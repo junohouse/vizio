@@ -29,12 +29,18 @@ capabilities = { has_discrete_power = true, has_discrete_input = true, has_volum
 # jacks this unit actually has — see `report_inputs`. Nothing to draw a cable to until it has
 # been reached once, which is the honest state rather than a guess.
 
-# The port lives in the driver, not here: every request is a `HostCall::Http` with a full
-# `https://<address>:7345/...` URL, so core never dials on this driver's behalf and a second
-# copy of 7345 could only ever drift from the one that is used. The block stays because its
-# presence is what says this set answers for itself rather than being shouted at over IR.
+# 7345 is written here and nowhere else that matters. The driver's runtime requests are bare
+# paths and core resolves them against this block — `tls` picks https, this picks the port — so
+# the copies that used to sit in `format!` strings beside every request are gone. The pairing
+# flow still spells out a full URL, because it runs before this device exists; it is also the
+# only thing left that assumes 7345, and the reason old firmware on 9000 has never paired.
+#
+# Declaring the block at all is also what tells core this set answers for itself, rather than
+# needing the CEC line on whatever screen is plugged into it.
 [[transport]]
 kind = "network"
+port = 7345
+tls = true
 
 [[property]]
 name = "Address"

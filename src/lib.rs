@@ -131,12 +131,10 @@ const CURRENT_INPUTS: &str = "/menu_native/dynamic/tv_settings/devices/current_i
 const PENDING_INPUT: &str = "pending_input";
 
 impl Vizio {
-    fn base(inst: &Instance) -> Option<String> {
-        let addr = inst.property("Address").as_str()?.trim().to_string();
-        if addr.is_empty() {
-            return None;
-        }
-        Some(format!("https://{addr}:7345"))
+    /// Whether an installer has told us where the set is. Not a URL any more — requests go out
+    /// as bare paths and core resolves the address, the port and the scheme from the project.
+    fn addressed(inst: &Instance) -> bool {
+        inst.property("Address").as_str().is_some_and(|a| !a.trim().is_empty())
     }
 
     fn auth(inst: &Instance) -> Option<String> {
@@ -146,14 +144,14 @@ impl Vizio {
     fn get(inst: &Instance, path: &str) -> Option<HostCall> {
         let token = Self::auth(inst)?;
         Some(HostCall::Http(
-            HttpRequest::new("GET", format!("{}{path}", Self::base(inst)?)).header("AUTH", token),
+            HttpRequest::new("GET", path).header("AUTH", token),
         ))
     }
 
     fn put(inst: &Instance, path: &str, body: Value) -> Option<HostCall> {
         let token = Self::auth(inst)?;
         Some(HostCall::Http(
-            HttpRequest::new("PUT", format!("{}{path}", Self::base(inst)?))
+            HttpRequest::new("PUT", path)
                 .json(body.to_string())
                 .header("AUTH", token),
         ))
@@ -276,7 +274,7 @@ impl DriverModule for Vizio {
         cmd: &str,
         args: &Args,
     ) -> Vec<HostCall> {
-        if Self::base(inst).is_none() {
+        if !Self::addressed(inst) {
             return vec![HostCall::warn("vizio: set the Address on this device first")];
         }
         if Self::auth(inst).is_none() {
