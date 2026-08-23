@@ -13,7 +13,7 @@ app_platform = "vizio"
 id = 1
 type = "media_player"
 primary = true
-name = "VIZIO"
+name = "SmartCast Home"
 # `has_apps` without the set ever listing one. The two really do come apart here: SmartCast can be
 # told to open Netflix over `PUT /app/launch`, and has no local endpoint that says what is
 # installed. So `apps` stays empty and core fills the offer from the shared catalog instead — the
@@ -22,7 +22,7 @@ name = "VIZIO"
 #
 # No has_deep_link: `MESSAGE` can carry a title on some apps, but nobody has verified which, and a
 # content id that silently opens a home screen is the failure that flag exists to prevent.
-capabilities = { has_transport = true, has_dpad = true, has_apps = true, is_video_source = true, is_audio_source = true }
+capabilities = { has_transport = true, has_dpad = true, has_apps = true, has_app_launcher = true, is_video_source = true, is_audio_source = true }
 
 [[proxy]]
 id = 2

@@ -236,7 +236,7 @@ impl Vizio {
                 let cname = i.get("CNAME").and_then(Value::as_str)?;
                 Some(ConnectionDecl {
                     id: Self::connection_id(cname)?,
-                    proxy: TV,
+                    proxy: Some(TV),
                     dir: Direction::Consumer,
                     class: Self::signal_class(cname).into(),
                     // The stock name, not `CUSTOM_NAME`: what somebody renamed an input to is
@@ -282,8 +282,15 @@ impl DriverModule for Vizio {
             return vec![HostCall::warn("vizio: this TV is not paired yet — run its setup flow")];
         }
 
-        // --- launching an app -------------------------------------------------------------
+        // --- launcher and apps ------------------------------------------------------------
         //
+        // SmartCast exposes its launcher as remote code 15, which is also the set's Home key.
+        // Core asks for the generic launcher command and never needs to know that mapping; a TV
+        // with a dedicated launcher input can implement the same command differently.
+        if cmd == "open_app_launcher" {
+            return Self::send_key(inst, HOME).into_iter().collect();
+        }
+
         // `launch_id` is the whole thing: VIZIO's own `app_type_payload`, handed over by core
         // from the shared catalog, and sent back to the set as the body of `PUT /app/launch`
         // unchanged. This driver never parses it — see the module header for why that matters.
@@ -1015,6 +1022,17 @@ mod tests {
         assert_eq!(body["KEYLIST"][0]["CODE"], 1);
     }
 
+    #[test]
+    fn the_app_launcher_uses_smartcasts_home_key() {
+        let calls = Vizio.on_command(&mut paired(), MEDIA, "open_app_launcher", &Args::new());
+        let [HostCall::Http(req)] = calls.as_slice() else {
+            panic!("expected one keypress, got {calls:?}");
+        };
+        let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["KEYLIST"][0]["CODESET"], 4);
+        assert_eq!(body["KEYLIST"][0]["CODE"], 15);
+    }
+
     /// The payload goes to the television exactly as the catalog holds it.
     ///
     /// Not rebuilt from parts, and that is the test. `MESSAGE` carries a nested Cast blob for
@@ -1242,7 +1260,11 @@ mod tests {
         // Apps and CEC placeholders are not jacks, and a disabled duplicate of the tuner is not
         // a second antenna socket.
         assert_eq!(connections.len(), 5);
-        assert!(connections.iter().all(|c| c.dir == Direction::Consumer && c.proxy == TV));
+        assert!(
+            connections
+                .iter()
+                .all(|c| c.dir == Direction::Consumer && c.proxy == Some(TV))
+        );
         let hdmi2 = connections.iter().find(|c| c.id == 1002).unwrap();
         assert_eq!(hdmi2.class, "HDMI");
         assert_eq!(hdmi2.name, "HDMI-2");
