@@ -43,8 +43,9 @@ capabilities = { has_transport = true, has_dpad = true, has_apps = true, has_app
 # 7345 is written here and nowhere else that matters. The driver's runtime requests are bare
 # paths and core resolves them against this block — `tls` picks https, this picks the port — so
 # the copies that used to sit in `format!` strings beside every request are gone. The pairing
-# flow still spells out a full URL, because it runs before this device exists; it is also the
-# only thing left that assumes 7345, and the reason old firmware on 9000 has never paired.
+# flow still spells out a full URL, because it runs before this device exists — but it follows
+# the port `_viziocast._tcp` announced rather than assuming this one, and writes a `Port`
+# property when a set turns out to answer on the older firmware's 9000. Core reads that first.
 #
 # Declaring the block at all is also what tells core this set answers for itself, rather than
 # needing the CEC line on whatever screen is plugged into it.

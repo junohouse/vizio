@@ -1,5 +1,6 @@
 //! VIZIO SmartCast TVs, over the local HTTPS API built into the set, port 7345 (older
-//! firmware: 9000). Self-signed certificate, wrong CN — core accepts it for a bare IP the same
+//! firmware: 9000 — announced in `_viziocast._tcp`'s SRV record and followed through pairing,
+//! rather than assumed; see `PAIRING_PORT`). Self-signed certificate, wrong CN — core accepts it for a bare IP the same
 //! way it accepts every other LAN bridge's; see `Tls::LOCAL` in `core`.
 //!
 //! ```text
@@ -129,6 +130,28 @@ const CURRENT_INPUTS: &str = "/menu_native/dynamic/tv_settings/devices/current_i
 /// write*, and the switch itself invalidates it — so a cached one authorises exactly one
 /// switch and every one after it is refused, silently, with the TV simply not moving.
 const PENDING_INPUT: &str = "pending_input";
+
+/// The port a set answers its pairing API on.
+///
+/// 7345 on current firmware and 9000 on older, which is a difference nothing here could act on
+/// while every URL spelled 7345 out — so a set on the older firmware could never be paired at
+/// all. Two things say otherwise now: `_viziocast._tcp` announces the real port in its SRV
+/// record, the way a Companion link and a HAP accessory do, and somebody typing an address by
+/// hand can write `10.0.0.5:9000`.
+const PAIRING_PORT: u64 = 7345;
+
+/// Split a typed `host:port`, leaving a bare host alone. IPv6 is not attempted: a set is
+/// reached by a DHCP address on a home LAN, and a literal `[::1]:9000` here would be inventing
+/// a case to get wrong.
+fn split_port(address: &str) -> (String, Option<u64>) {
+    match address.rsplit_once(':') {
+        Some((host, port)) => match port.trim().parse::<u64>() {
+            Ok(p) if !host.trim().is_empty() => (host.trim().to_string(), Some(p)),
+            _ => (address.trim().to_string(), None),
+        },
+        None => (address.trim().to_string(), None),
+    }
+}
 
 impl Vizio {
     /// Whether an installer has told us where the set is. Not a URL any more — requests go out
@@ -529,6 +552,12 @@ impl Vizio {
                     .and_then(|c| c.get("address"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                // What the SRV record said, not what this driver assumes. A set on the older
+                // firmware answers on 9000, and every URL below used to spell 7345.
+                let found_port = candidate
+                    .and_then(|c| c.get("port"))
+                    .and_then(Value::as_u64)
+                    .filter(|p| *p > 0);
                 // What the set calls itself. A television announces the name somebody gave it
                 // when they set it up — "Living Room" — and that is a better name for it in the
                 // tree than the model with an IP address after it.
@@ -543,11 +572,12 @@ impl Vizio {
                 // like it — so showing a form to confirm a number nobody chose and nobody
                 // should have to keep is asking somebody to pin a lease.
                 if let Some(address) = found {
+                    let port = found_port.unwrap_or(PAIRING_PORT);
                     return (
                         SetupStep::Fetch {
                             request: HttpRequest::new(
                                 "PUT",
-                                format!("https://{address}:7345/pairing/start"),
+                                format!("https://{address}:{port}/pairing/start"),
                             )
                             .json(
                                 json!({ "DEVICE_ID": DEVICE_ID, "DEVICE_NAME": DEVICE_NAME })
@@ -556,7 +586,7 @@ impl Vizio {
                             note: "asking the TV to show a pairing code".into(),
                         },
                         json!({
-                            "phase": "started", "address": address,
+                            "phase": "started", "address": address, "port": port,
                             "found_name": found_name,
                         }),
                     );
@@ -589,23 +619,31 @@ impl Vizio {
                 // the network, or a pairing being started again after a wrong code, carries it
                 // in `state` — and reading only `input` made the retry fail with "an address is
                 // needed" about a television whose address had never been in doubt.
-                let Some(address) = address.clone() else {
+                let Some(typed) = address.clone() else {
                     return (
                         SetupStep::Failed { reason: "an address is needed".into() },
                         Value::Null,
                     );
                 };
+                // A retry after a wrong code comes back through here with the port already
+                // settled in state, so that is preferred over re-reading the typed string.
+                let (address, typed_port) = split_port(&typed);
+                let port = state
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .or(typed_port)
+                    .unwrap_or(PAIRING_PORT);
                 (
                     SetupStep::Fetch {
                         request: HttpRequest::new(
                             "PUT",
-                            format!("https://{address}:7345/pairing/start"),
+                            format!("https://{address}:{port}/pairing/start"),
                         )
                         .json(json!({ "DEVICE_ID": DEVICE_ID, "DEVICE_NAME": DEVICE_NAME }).to_string()),
                         note: "asking the TV to show a pairing code".into(),
                     },
                     json!({
-                        "phase": "started", "address": address,
+                        "phase": "started", "address": address, "port": port,
                         "found_name": state.get("found_name"),
                     }),
                 )
@@ -613,6 +651,7 @@ impl Vizio {
 
             "started" => {
                 let address = state.get("address").and_then(Value::as_str).unwrap_or_default().to_string();
+                let port = state.get("port").and_then(Value::as_u64).unwrap_or(PAIRING_PORT);
                 let response = input.get("response").cloned().unwrap_or(Value::Null);
                 let item = response.get("ITEM");
                 let (Some(token), Some(challenge)) = (
@@ -643,7 +682,7 @@ impl Vizio {
                                 retry_ms: 5_000,
                             },
                             json!({
-                                "phase": "entered", "address": address,
+                                "phase": "entered", "address": address, "port": port,
                                 "found_name": state.get("found_name"),
                             }),
                         );
@@ -679,7 +718,7 @@ impl Vizio {
                         }],
                     },
                     json!({
-                        "phase": "coded", "address": address,
+                        "phase": "coded", "address": address, "port": port,
                         "req_token": token, "challenge_type": challenge,
                         "found_name": state.get("found_name"),
                     }),
@@ -688,6 +727,7 @@ impl Vizio {
 
             "coded" => {
                 let address = state.get("address").and_then(Value::as_str).unwrap_or_default().to_string();
+                let port = state.get("port").and_then(Value::as_u64).unwrap_or(PAIRING_PORT);
                 let req_token = state.get("req_token").and_then(Value::as_i64).unwrap_or(0);
                 let challenge = state.get("challenge_type").and_then(Value::as_i64).unwrap_or(0);
                 let pin = input.get("pin").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -698,7 +738,7 @@ impl Vizio {
                     SetupStep::Fetch {
                         request: HttpRequest::new(
                             "PUT",
-                            format!("https://{address}:7345/pairing/pair"),
+                            format!("https://{address}:{port}/pairing/pair"),
                         )
                         .json(
                             json!({
@@ -712,7 +752,7 @@ impl Vizio {
                         note: "checking the code".into(),
                     },
                     json!({
-                        "phase": "paired", "address": address,
+                        "phase": "paired", "address": address, "port": port,
                         "req_token": req_token, "challenge_type": challenge,
                         "found_name": state.get("found_name"),
                     }),
@@ -721,6 +761,7 @@ impl Vizio {
 
             "paired" => {
                 let address = state.get("address").and_then(Value::as_str).unwrap_or_default().to_string();
+                let port = state.get("port").and_then(Value::as_u64).unwrap_or(PAIRING_PORT);
                 let response = input.get("response").cloned().unwrap_or(Value::Null);
                 let Some(token) = response.get("ITEM").and_then(|i| i.get("AUTH_TOKEN")).and_then(Value::as_str)
                 else {
@@ -739,7 +780,7 @@ impl Vizio {
                         SetupStep::Fetch {
                             request: HttpRequest::new(
                                 "PUT",
-                                format!("https://{address}:7345/pairing/cancel"),
+                                format!("https://{address}:{port}/pairing/cancel"),
                             )
                             .json(
                                 json!({
@@ -753,7 +794,7 @@ impl Vizio {
                             note: "that code was not accepted — clearing it to try again".into(),
                         },
                         json!({
-                            "phase": "entered", "address": address,
+                            "phase": "entered", "address": address, "port": port,
                             "found_name": state.get("found_name"),
                         }),
                     );
@@ -774,12 +815,22 @@ impl Vizio {
                             .unwrap_or_else(|| format!("VIZIO TV ({address})")),
                         kind: "VIZIO TV".into(),
                         driver_id: "vizio.tv".into(),
-                        properties: [
-                            ("Address".to_string(), json!(address)),
-                            ("Auth Token".to_string(), json!(token)),
-                        ]
-                        .into_iter()
-                        .collect(),
+                        properties: {
+                            let mut props = std::collections::BTreeMap::from([
+                                ("Address".to_string(), json!(address)),
+                                ("Auth Token".to_string(), json!(token)),
+                            ]);
+                            // Only when it is not the manifest's. Core reads `Port` ahead of
+                            // the transport's when it resolves this driver's requests, so
+                            // writing 7345 here would put a second copy of the ordinary answer
+                            // on every device for the sake of the rare one — while a set that
+                            // paired on 9000 genuinely needs it recorded, or every request
+                            // after setup would go somewhere it does not answer.
+                            if port != PAIRING_PORT {
+                                props.insert("Port".to_string(), json!(port));
+                            }
+                            props
+                        },
                         verified: "paired and holding an auth token".into(),
                         ..Default::default()
                     }]),
@@ -826,6 +877,88 @@ mod seeded_tests {
             panic!("expected the pairing request, got {step:?}")
         };
         assert!(request.url.starts_with("https://192.168.1.175:7345/pairing/start"), "{}", request.url);
+    }
+
+    /// Older firmware answers on 9000, and every pairing URL used to spell 7345 — so a set on
+    /// it could not be paired at all, and the driver's own header comment had said so since it
+    /// was written. `_viziocast._tcp` announces the real port; this follows it, and records it
+    /// on the device so the requests after setup go to the same place the pairing did.
+    #[test]
+    fn a_set_on_the_older_firmware_pairs_on_the_port_it_announced() {
+        let seed = json!({
+            "mdns_candidates": [
+                { "address": "192.168.1.175", "name": "Den", "port": 9000 }
+            ]
+        });
+        let (step, state) = Vizio.discover("vizio.tv", &seed, &Args::new());
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert_eq!(request.url, "https://192.168.1.175:9000/pairing/start");
+
+        let mut started = Args::new();
+        started.insert("status".into(), json!(200));
+        started.insert(
+            "response".into(),
+            json!({ "ITEM": { "PAIRING_REQ_TOKEN": 1, "CHALLENGE_TYPE": 1 } }),
+        );
+        let (_, state) = Vizio.setup("vizio.tv", &state, &started);
+        let mut pin = Args::new();
+        pin.insert("pin".into(), json!("1234"));
+        let (step, state) = Vizio.setup("vizio.tv", &state, &pin);
+
+        // The port survives every hand-off, not just the first request.
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert_eq!(request.url, "https://192.168.1.175:9000/pairing/pair");
+
+        let mut paired = Args::new();
+        paired.insert("status".into(), json!(200));
+        paired.insert("response".into(), json!({ "ITEM": { "AUTH_TOKEN": "tok" } }));
+        let (step, _) = Vizio.setup("vizio.tv", &state, &paired);
+        let SetupStep::Done { devices, .. } = step else { panic!("expected done: {step:?}") };
+        assert_eq!(devices[0].properties.get("Port"), Some(&json!(9000)));
+    }
+
+    /// And the ordinary set records no `Port` at all: core reads the manifest's transport when
+    /// the device says nothing, so writing 7345 on every television would be a second copy of
+    /// the answer that is already there.
+    #[test]
+    fn a_set_on_the_usual_port_is_left_to_the_manifest() {
+        let seed = json!({
+            "mdns_candidates": [{ "address": "192.168.1.175", "name": "Den", "port": 7345 }]
+        });
+        let (_, state) = Vizio.discover("vizio.tv", &seed, &Args::new());
+        let mut started = Args::new();
+        started.insert("status".into(), json!(200));
+        started.insert(
+            "response".into(),
+            json!({ "ITEM": { "PAIRING_REQ_TOKEN": 1, "CHALLENGE_TYPE": 1 } }),
+        );
+        let (_, state) = Vizio.setup("vizio.tv", &state, &started);
+        let mut pin = Args::new();
+        pin.insert("pin".into(), json!("1234"));
+        let (_, state) = Vizio.setup("vizio.tv", &state, &pin);
+        let mut paired = Args::new();
+        paired.insert("status".into(), json!(200));
+        paired.insert("response".into(), json!({ "ITEM": { "AUTH_TOKEN": "tok" } }));
+        let (step, _) = Vizio.setup("vizio.tv", &state, &paired);
+        let SetupStep::Done { devices, .. } = step else { panic!("expected done: {step:?}") };
+        assert_eq!(devices[0].properties.get("Port"), None);
+    }
+
+    /// Typed by hand, for a network where multicast never arrives — which is the only way an
+    /// older set can be reached, since nothing else would say 9000.
+    #[test]
+    fn a_typed_address_may_carry_its_own_port() {
+        assert_eq!(split_port("10.0.0.5:9000"), ("10.0.0.5".into(), Some(9000)));
+        assert_eq!(split_port("10.0.0.5"), ("10.0.0.5".into(), None));
+        // Not a port, so not split — the whole string is the host and the default stands.
+        assert_eq!(split_port("tv.local:eight"), ("tv.local:eight".into(), None));
+
+        let (_, state) = Vizio.discover("vizio.tv", &json!({}), &Args::new());
+        let mut address = Args::new();
+        address.insert("address".into(), json!("10.0.0.5:9000"));
+        let (step, _) = Vizio.setup("vizio.tv", &state, &address);
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert_eq!(request.url, "https://10.0.0.5:9000/pairing/start");
     }
 
     /// The set is named after itself, all the way through pairing.
