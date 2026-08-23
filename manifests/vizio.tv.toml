@@ -22,37 +22,19 @@ type = "tv"
 name = "Screen"
 capabilities = { has_discrete_power = true, has_discrete_input = true, has_volume = true, has_discrete_mute = true }
 
-[[connection]]
-id = 1001
-proxy = 2
-dir = "consumer"
-class = "HDMI"
-name = "HDMI 1"
+# No `[[connection]]` blocks. A manifest describes a product line, so any list here is right
+# for no particular set: four HDMI declarations gave a three-port V-series a phantom jack the
+# pathfinder would happily route a room through, and hid the fifth on a set that has one. The
+# driver reads `current_inputs` on every bind and answers `HostCall::Connections` with the
+# jacks this unit actually has — see `report_inputs`. Nothing to draw a cable to until it has
+# been reached once, which is the honest state rather than a guess.
 
-[[connection]]
-id = 1002
-proxy = 2
-dir = "consumer"
-class = "HDMI"
-name = "HDMI 2"
-
-[[connection]]
-id = 1003
-proxy = 2
-dir = "consumer"
-class = "HDMI"
-name = "HDMI 3"
-
-[[connection]]
-id = 1004
-proxy = 2
-dir = "consumer"
-class = "HDMI"
-name = "HDMI 4"
-
+# The port lives in the driver, not here: every request is a `HostCall::Http` with a full
+# `https://<address>:7345/...` URL, so core never dials on this driver's behalf and a second
+# copy of 7345 could only ever drift from the one that is used. The block stays because its
+# presence is what says this set answers for itself rather than being shouted at over IR.
 [[transport]]
 kind = "network"
-port = 7345
 
 [[property]]
 name = "Address"

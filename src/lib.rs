@@ -37,10 +37,11 @@
 //!
 //! # The inputs are read, not assumed
 //!
-//! A manifest declares four HDMI ports because it describes a product line; the set this was
-//! written against has three, and the fourth is a jack the pathfinder would happily route a
-//! room through. So `current_inputs` is read on every bind and answered with
-//! [`HostCall::Connections`], which replaces that guess for this one unit.
+//! The manifest declares no connections at all, because a manifest describes a product line
+//! and no single VIZIO has the line's jacks: the set this was written against has three HDMI
+//! and the four that used to be declared gave it a phantom fourth the pathfinder would happily
+//! route a room through. So `current_inputs` is read on every bind and answered with
+//! [`HostCall::Connections`], and that is the only place a VIZIO's inputs come from.
 //!
 //! Connection ids are **derived from the `CNAME`** — `hdmi2` is always 1002 — rather than from
 //! the order the list arrived in, because a project remembers what an installer wired by that
@@ -220,10 +221,10 @@ impl Vizio {
 
     /// The inputs this set actually has, from a `current_inputs` reading.
     ///
-    /// The manifest declares four HDMI ports because a manifest describes a product line; this
-    /// V-series has three, and the fourth is a jack the pathfinder would otherwise happily route
-    /// a room through. Only inputs the TV marks both `ENABLED` and `VISIBLE` count — the rest
-    /// are placeholders it carries for hardware nobody owns.
+    /// The only place this driver's connections come from — the manifest declares none, since
+    /// a four-HDMI guess gives this three-port V-series a jack the pathfinder would otherwise
+    /// happily route a room through. Only inputs the TV marks both `ENABLED` and `VISIBLE`
+    /// count — the rest are placeholders it carries for hardware nobody owns.
     fn report_inputs(value: &Value) -> Option<HostCall> {
         let inputs = value.as_array()?;
         let connections: Vec<ConnectionDecl> = inputs
@@ -1222,8 +1223,8 @@ mod tests {
         assert!(driver.on_event(&mut inst, 0, "http_response", &a).is_empty());
     }
     /// The real `current_inputs` payload from a V505-H19, trimmed to the entries that matter.
-    /// Its manifest declares four HDMI ports; this set has three, and the fourth is a jack the
-    /// pathfinder would otherwise route a room through.
+    /// This set has three HDMI jacks, so a fourth appearing anywhere is a jack the pathfinder
+    /// would otherwise route a room through.
     #[test]
     fn only_real_jacks_are_reported_as_connections() {
         let driver = Vizio;
