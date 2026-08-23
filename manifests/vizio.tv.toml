@@ -9,18 +9,29 @@ primary = true
 # Where the app ids come from
 app_platform = "vizio"
 
-[[proxy]]
-id = 1
-type = "media_player"
-primary = true
-name = "SmartCast Home"
-capabilities = { has_transport = true, has_dpad = true, has_apps = true, has_app_launcher = true, is_video_source = true, is_audio_source = true }
-
+# The panel, declared first and marked primary, so this reads as a *television* with SmartCast
+# in it. That is what one is: somebody bought a television. Bindings are created in the order
+# this file declares them — see `Project::install` — so this is what leads in the tree, and
+# `primary` is what the assistant falls back to when a command could go to either.
+#
+# The launcher led here at first, and it put "SmartCast Home" at the top of a device somebody
+# calls the living room TV, with the screen filed underneath as an accessory of its app menu.
+# `roku.tv` is the same shape for the same reason.
 [[proxy]]
 id = 2
 type = "tv"
+primary = true
 name = "Screen"
 capabilities = { has_discrete_power = true, has_discrete_input = true, has_volume = true, has_discrete_mute = true }
+
+# SmartCast itself. Still id 1 though it is declared second: the ids are the driver's own
+# addressing, `MEDIA` and `TV` are 1 and 2 in `lib.rs`, and renumbering to match the reading
+# order would move both for no gain.
+[[proxy]]
+id = 1
+type = "media_player"
+name = "SmartCast Home"
+capabilities = { has_transport = true, has_dpad = true, has_apps = true, has_app_launcher = true, is_video_source = true, is_audio_source = true }
 
 # No `[[connection]]` blocks. A manifest describes a product line, so any list here is right
 # for no particular set: four HDMI declarations gave a three-port V-series a phantom jack the
