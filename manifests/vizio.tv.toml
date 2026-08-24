@@ -53,8 +53,10 @@ capabilities = { has_transport = true, has_dpad = true, has_apps = true, has_app
 #
 # Declaring the block at all is also what tells core this set answers for itself, rather than
 # needing the CEC line on whatever screen is plugged into it.
-[[transport]]
+[[control]]
+id = 1
 kind = "network"
+name = "SmartCast API"
 port = 7345
 tls = true
 
