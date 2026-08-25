@@ -89,9 +89,33 @@ use driver_sdk::Value;
 #[derive(Default)]
 pub struct Vizio;
 
-/// Fixed, because nothing about pairing needs this to vary — the TV tracks one paired identity
-/// per string. A real client (the SmartCast Mobile app) does the same with its own constant.
-const DEVICE_ID: &str = "juno";
+/// What this controller calls itself to the television, and the reason it is not a constant.
+///
+/// A SmartCast set keeps **one auth token per `DEVICE_ID`** and evicts the previous one when the
+/// same id pairs again. With `"juno"` compiled in, every Juno controller on a LAN was the same
+/// client: pairing a television from a second controller silently unpaired it from the first,
+/// which then answered `REQUIRES_PAIRING` — 403 on `/menu_native/…`, 401 on `/key_command/` —
+/// against a device still holding a token that looked perfectly good.
+///
+/// So it comes from core, which keeps one per installation and never changes it: see
+/// `Store::install_id`. It arrives in the setup seed and is carried through the flow's state,
+/// because every phase here rebuilds state from scratch.
+///
+/// `"juno"` remains the fallback, for a controller too old to send one. That is also what every
+/// set paired before this is holding a token *for*, and those keep working untouched — the token
+/// is what authenticates an ordinary request; the id is only ever sent while pairing.
+fn device_id(state: &Value) -> String {
+    state
+        .get("install_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("juno")
+        .to_string()
+}
+
+/// What the television shows on screen while it is asking for the code. A person reads this, so
+/// it stays a word rather than becoming the id above.
 const DEVICE_NAME: &str = "Juno";
 
 const MEDIA: LocalId = 1;
@@ -632,6 +656,9 @@ impl DriverModule for Vizio {
 impl Vizio {
     fn flow(&self, state: &Value, input: &Args) -> (SetupStep, Value) {
         let phase = state.get("phase").and_then(Value::as_str).unwrap_or("start");
+        // Carried through every transition below, because each arm rebuilds state from scratch
+        // — the same reason `found_name` and `port` are re-stated. See `device_id`.
+        let id = device_id(state);
         // The set's address, from whichever side knows it. Somebody typing it in puts it in
         // `input`; a set found on the network — or a pairing being started again after a wrong
         // code — carries it in `state`.
@@ -680,13 +707,13 @@ impl Vizio {
                                 format!("https://{address}:{port}/pairing/start"),
                             )
                             .json(
-                                json!({ "DEVICE_ID": DEVICE_ID, "DEVICE_NAME": DEVICE_NAME })
+                                json!({ "DEVICE_ID": id, "DEVICE_NAME": DEVICE_NAME })
                                     .to_string(),
                             ),
                             note: "asking the TV to show a pairing code".into(),
                         },
                         json!({
-                            "phase": "started", "address": address, "port": port,
+                            "phase": "started", "install_id": id, "address": address, "port": port,
                             "found_name": found_name,
                         }),
                     );
@@ -710,7 +737,7 @@ impl Vizio {
                             required: true,
                         }],
                     },
-                    json!({ "phase": "entered", "found_name": found_name }),
+                    json!({ "phase": "entered", "install_id": id, "found_name": found_name }),
                 )
             }
 
@@ -739,11 +766,11 @@ impl Vizio {
                             "PUT",
                             format!("https://{address}:{port}/pairing/start"),
                         )
-                        .json(json!({ "DEVICE_ID": DEVICE_ID, "DEVICE_NAME": DEVICE_NAME }).to_string()),
+                        .json(json!({ "DEVICE_ID": id, "DEVICE_NAME": DEVICE_NAME }).to_string()),
                         note: "asking the TV to show a pairing code".into(),
                     },
                     json!({
-                        "phase": "started", "address": address, "port": port,
+                        "phase": "started", "install_id": id, "address": address, "port": port,
                         "found_name": state.get("found_name"),
                     }),
                 )
@@ -782,7 +809,7 @@ impl Vizio {
                                 retry_ms: 5_000,
                             },
                             json!({
-                                "phase": "entered", "address": address, "port": port,
+                                "phase": "entered", "install_id": id, "address": address, "port": port,
                                 "found_name": state.get("found_name"),
                             }),
                         );
@@ -837,7 +864,7 @@ impl Vizio {
                         }],
                     },
                     json!({
-                        "phase": "coded", "address": address, "port": port,
+                        "phase": "coded", "install_id": id, "address": address, "port": port,
                         "req_token": token, "challenge_type": challenge,
                         "found_name": state.get("found_name"),
                     }),
@@ -861,7 +888,7 @@ impl Vizio {
                         )
                         .json(
                             json!({
-                                "DEVICE_ID": DEVICE_ID,
+                                "DEVICE_ID": id,
                                 "CHALLENGE_TYPE": challenge,
                                 "PAIRING_REQ_TOKEN": req_token,
                                 "RESPONSE_VALUE": pin,
@@ -871,7 +898,7 @@ impl Vizio {
                         note: "checking the code".into(),
                     },
                     json!({
-                        "phase": "paired", "address": address, "port": port,
+                        "phase": "paired", "install_id": id, "address": address, "port": port,
                         "req_token": req_token, "challenge_type": challenge,
                         "found_name": state.get("found_name"),
                     }),
@@ -918,7 +945,7 @@ impl Vizio {
                             )
                             .json(
                                 json!({
-                                    "DEVICE_ID": DEVICE_ID,
+                                    "DEVICE_ID": id,
                                     "CHALLENGE_TYPE": challenge,
                                     "RESPONSE_VALUE": "1111",
                                     "PAIRING_REQ_TOKEN": req_token,
@@ -928,7 +955,7 @@ impl Vizio {
                             note: "that code was not accepted — clearing it to try again".into(),
                         },
                         json!({
-                            "phase": "entered", "address": address, "port": port,
+                            "phase": "entered", "install_id": id, "address": address, "port": port,
                             "found_name": state.get("found_name"),
                         }),
                     );
@@ -1545,6 +1572,63 @@ mod tests {
         };
         assert_eq!(name, "power_changed");
         assert_eq!(args.get("on").unwrap(), &json!(true));
+    }
+
+    /// This controller's own name reaches the television, and survives every hand-off.
+    ///
+    /// A SmartCast set keeps one auth token per `DEVICE_ID`, so `"juno"` compiled in made every
+    /// Juno controller the same client: pairing a set from a second controller unpaired it from
+    /// the first, which then answered `REQUIRES_PAIRING` holding a token that looked fine.
+    ///
+    /// Every arm of this flow rebuilds state from scratch, so "it is in the seed" is not enough
+    /// — it has to be re-stated at each transition, and a wrong code sends the flow back round
+    /// through `entered` where dropping it would silently fall back to `juno` on the retry.
+    #[test]
+    fn the_controllers_own_name_is_what_pairs_and_it_survives_the_flow() {
+        let seeded = json!({
+            "mdns_candidates": [{ "address": "192.168.1.175", "service": "_viziocast._tcp" }],
+            "install_id": "6f1c-this-controller",
+        });
+        let (step, state) = Vizio.discover("vizio.tv", &seeded, &Args::new());
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert!(
+            request.body.as_deref().unwrap_or_default().contains("6f1c-this-controller"),
+            "the pairing request names this controller: {:?}",
+            request.body,
+        );
+
+        // Through the code screen and on to the pairing itself.
+        let mut started = Args::new();
+        started.insert("status".into(), json!(200));
+        started.insert(
+            "response".into(),
+            json!({ "ITEM": { "PAIRING_REQ_TOKEN": 9, "CHALLENGE_TYPE": 1 } }),
+        );
+        let (_, state) = Vizio.setup("vizio.tv", &state, &started);
+        let mut pin = Args::new();
+        pin.insert("pin".into(), json!("1234"));
+        let (step, _) = Vizio.setup("vizio.tv", &state, &pin);
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert!(
+            request.body.as_deref().unwrap_or_default().contains("6f1c-this-controller"),
+            "and so does the one that spends the code: {:?}",
+            request.body,
+        );
+
+        // A controller too old to send one still pairs, as whatever every set already knows it
+        // as. The id is only ever sent while pairing, so a television paired before this keeps
+        // working on the token it already holds.
+        let (step, _) = Vizio.discover(
+            "vizio.tv",
+            &json!({ "mdns_candidates": [{ "address": "192.168.1.175" }] }),
+            &Args::new(),
+        );
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert!(
+            request.body.as_deref().unwrap_or_default().contains(r#""DEVICE_ID":"juno""#),
+            "{:?}",
+            request.body,
+        );
     }
 
     /// A set refusing the token says so, once, and in words somebody can act on.
