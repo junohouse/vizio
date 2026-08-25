@@ -371,14 +371,17 @@ impl Vizio {
     /// a four-HDMI guess gives this three-port V-series a jack the pathfinder would otherwise
     /// happily route a room through. Only inputs the TV marks both `ENABLED` and `VISIBLE`
     /// count — the rest are placeholders it carries for hardware nobody owns.
-    fn report_inputs(value: &Value) -> Option<HostCall> {
-        let inputs = value.as_array()?;
+    fn report_inputs(value: &Value) -> Vec<HostCall> {
+        let Some(inputs) = value.as_array() else {
+            return Vec::new();
+        };
+        let real = |i: &&Value| {
+            i.get("ENABLED").and_then(Value::as_bool) == Some(true)
+                && i.get("VISIBLE").and_then(Value::as_bool) == Some(true)
+        };
         let connections: Vec<ConnectionDecl> = inputs
             .iter()
-            .filter(|i| {
-                i.get("ENABLED").and_then(Value::as_bool) == Some(true)
-                    && i.get("VISIBLE").and_then(Value::as_bool) == Some(true)
-            })
+            .filter(real)
             .filter_map(|i| {
                 let cname = i.get("CNAME").and_then(Value::as_str)?;
                 Some(ConnectionDecl {
@@ -393,7 +396,41 @@ impl Vizio {
                 })
             })
             .collect();
-        Some(HostCall::Connections { connections })
+
+        // The same reading, read the other way. Everything the set lists that is *not* a jack is
+        // one of its own sources — `cast`, `airplay`, `watchfree` — and it is the set saying so
+        // rather than this driver keeping a list that goes stale the day VIZIO adds one.
+        //
+        // Kept apart from the connections above and not merged into them, because they are a
+        // different kind of thing: nothing is wired to AirPlay, nothing can be routed through
+        // it, and a pathfinder handed one as a jack would solve a path to a socket that does not
+        // exist. What they are worth is being shown beside the jacks on a control surface — a
+        // television sitting on AirPlay should say so rather than looking like it is on nothing.
+        let sources: Vec<String> = inputs
+            .iter()
+            .filter(real)
+            .filter_map(|i| {
+                let cname = i.get("CNAME").and_then(Value::as_str)?;
+                if Self::connection_id(cname).is_some() {
+                    return None;
+                }
+                // Its display name, which is what the set shows and what `current_input` reads
+                // back — so what is drawn and what "it is on this one" matches on are the same
+                // string. `SMARTCAST` is the launcher, not a source on it.
+                let name = i.get("NAME").and_then(Value::as_str)?.trim();
+                (!name.is_empty() && !matches!(name.to_ascii_uppercase().as_str(), "SMARTCAST" | "CAST"))
+                    .then(|| name.to_string())
+            })
+            .collect();
+
+        vec![
+            HostCall::Connections { connections },
+            HostCall::SetState {
+                proxy: TV,
+                key: "built_in_sources".into(),
+                value: json!(sources),
+            },
+        ]
     }
 
     /// Whether this reply is the set refusing the token, rather than an answer to read.
@@ -635,7 +672,7 @@ impl DriverModule for Vizio {
         // An array: the input list. Told apart from the two scalars below by shape, like every
         // other reply here — see the module doc.
         if value.is_array() {
-            return Self::report_inputs(value).into_iter().collect();
+            return Self::report_inputs(value);
         }
 
         // A bare number: `power_mode`.
@@ -695,7 +732,8 @@ impl DriverModule for Vizio {
             // HDMI 2 would otherwise still be reported as playing AirPlay, on an input that has
             // a cable in it — and `null` rather than `""`, because every screen reads an absent
             // value as "nothing playing" and an empty string as a title it should draw.
-            out.push(match Self::built_in_source(name) {
+            let on = Self::built_in_source(name);
+            out.push(match on {
                 Some(source) => {
                     let mut a = Args::new();
                     a.insert("app".into(), json!(source));
@@ -707,6 +745,13 @@ impl DriverModule for Vizio {
                     value: Value::Null,
                 },
             });
+            // And on the screen, beside the jacks it is listed with. The media player's `app`
+            // above is what the *room* is watching; this is which of the set's own sources the
+            // *screen* is on, which is what its control surface draws — an empty string on a
+            // jack, so a television that moved back to HDMI 2 stops showing AirPlay as lit.
+            let mut a = Args::new();
+            a.insert("source".into(), json!(on.unwrap_or_default()));
+            out.push(HostCall::notify(TV, "source_changed", a));
             return out;
         }
 
@@ -1644,10 +1689,12 @@ mod tests {
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("HDMI-2", 99));
         // And what the set's own player is showing, cleared — see
         // `a_built_in_source_is_reported_as_what_the_set_is_showing`.
-        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. }] = calls.as_slice()
+        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. },
+             HostCall::Notify { name: source, .. }] = calls.as_slice()
         else {
-            panic!("expected input_changed and the app cleared, got {calls:?}");
+            panic!("expected input_changed, the app cleared, and the screen's source, got {calls:?}");
         };
+        assert_eq!(source, "source_changed");
         assert_eq!(name, "input_changed");
         assert_eq!(args.get("connection").unwrap(), &json!(1002));
     }
@@ -1715,11 +1762,13 @@ mod tests {
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("Videocore", 1));
         // And nothing claimed about what is playing: a renamed jack is a jack, not an app
         // called Videocore. See `built_in_source`.
-        let [HostCall::Notify { args, .. }, HostCall::SetState { value, .. }] = calls.as_slice()
+        let [HostCall::Notify { args, .. }, HostCall::SetState { value, .. },
+             HostCall::Notify { name: source, .. }] = calls.as_slice()
         else {
-            panic!("expected input_changed and the app cleared, got {calls:?}");
+            panic!("expected input_changed, the app cleared, and the screen's source, got {calls:?}");
         };
         assert_eq!(value, &Value::Null);
+        assert_eq!(source, "source_changed");
         assert_eq!(
             args.get("connection").unwrap(),
             &json!(0),
@@ -1741,10 +1790,12 @@ mod tests {
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("SMARTCAST", 7));
         // The launcher is the home screen, not an app called SmartCast: no connection, and
         // nothing playing.
-        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. }] = calls.as_slice()
+        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. },
+             HostCall::Notify { name: source, .. }] = calls.as_slice()
         else {
-            panic!("expected input_changed and the app cleared, got {calls:?}");
+            panic!("expected input_changed, the app cleared, and the screen's source, got {calls:?}");
         };
+        assert_eq!(source, "source_changed");
         assert_eq!(name, "input_changed");
         assert_eq!(args.get("connection").unwrap(), &json!(0));
     }
@@ -1900,9 +1951,17 @@ mod tests {
             ] }] }),
         );
         let calls = driver.on_event(&mut inst, 0, "http_response", &a);
-        let [HostCall::Connections { connections }] = calls.as_slice() else {
-            panic!("expected one Connections call, got {calls:?}");
+        let [HostCall::Connections { connections }, HostCall::SetState { key, value, .. }] =
+            calls.as_slice()
+        else {
+            panic!("expected the jacks and the set's own sources, got {calls:?}");
         };
+
+        // The same reading, read the other way: everything listed that is not a jack. From the
+        // set rather than from a list in this driver, which would go stale the day VIZIO adds
+        // one — and without `SMARTCAST`, which is the launcher rather than a source on it.
+        assert_eq!(key, "built_in_sources");
+        assert_eq!(value, &json!(["WatchFree+", "AirPlay"]));
 
         let ids: Vec<LocalId> = connections.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1101, 1001, 1002, 1003, 1201], "three HDMI, composite, antenna");
