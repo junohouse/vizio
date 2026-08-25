@@ -132,6 +132,9 @@ const CURRENT_INPUTS: &str = "/menu_native/dynamic/tv_settings/devices/current_i
 /// switch and every one after it is refused, silently, with the TV simply not moving.
 const PENDING_INPUT: &str = "pending_input";
 
+/// Whether the "your pairing is stale" warning has already been said for this instance.
+const NAGGED: &str = "nagged_pairing";
+
 /// The port a set answers its pairing API on.
 ///
 /// 7345 on current firmware and 9000 on older, which is a difference nothing here could act on
@@ -329,6 +332,22 @@ impl Vizio {
         Some(HostCall::Connections { connections })
     }
 
+    /// Whether this reply is the set refusing the token, rather than an answer to read.
+    ///
+    /// Both halves, because either alone is wrong. The status alone would catch a 403 from
+    /// something that is not the television at all; `RESULT` alone would miss a refusal whose
+    /// body did not parse. A 200 carrying `REQUIRES_PAIRING` counts too — that is what
+    /// `/pairing/start` answers before anything is paired.
+    fn refused(args: &Args, body: &Value) -> bool {
+        let status = args.get("status").and_then(Value::as_u64).unwrap_or(0);
+        let result = body
+            .pointer("/STATUS/RESULT")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        result == "REQUIRES_PAIRING" || matches!(status, 401 | 403)
+    }
+
     fn send_key(inst: &Instance, (codeset, code): Key) -> Option<HostCall> {
         Self::put(
             inst,
@@ -501,6 +520,32 @@ impl DriverModule for Vizio {
         let Some(body) = args.get("body") else {
             return Vec::new();
         };
+
+        // The set refusing the token this driver is holding. Said out loud, because until this
+        // it was said nowhere: `on_event` read `ITEMS` and a refusal carries none, so a
+        // television whose pairing had stopped being accepted answered every request with
+        // `REQUIRES_PAIRING` and the driver reported nothing at all. What an installer saw was
+        // core's own line — `… answered 403 to GET` — against a device that looked configured,
+        // with a token sitting in its properties.
+        //
+        // 403 *and* 401, because the set uses both and which one it picks is the path rather
+        // than the reason: measured on a V505-H9, `/menu_native/…` answers 403 and
+        // `/key_command/` answers 401, both `REQUIRES_PAIRING`, both meaning the same thing.
+        // `/state/device/power_mode` needs no token at all and answers 200, which is why a
+        // rejected pairing looks like a set that is half working.
+        if Self::refused(args, body) {
+            // Once. Every poll takes this path while the pairing is stale, and a line a second
+            // in the log is how the one that explains it gets lost.
+            if inst.scratch.insert(NAGGED.into(), json!(true)).is_some() {
+                return Vec::new();
+            }
+            return vec![HostCall::warn(
+                "vizio: this TV is no longer accepting the token it was paired with — run its \
+                 setup again to pair it. A SmartCast set issues one token per name, so pairing \
+                 it a second time invalidates the first.",
+            )];
+        }
+        inst.scratch.remove(NAGGED);
         let Some(item) = body.get("ITEMS").and_then(Value::as_array).and_then(|a| a.first())
         else {
             return Vec::new(); // a key_command reply, or nothing this driver reads
@@ -1500,6 +1545,53 @@ mod tests {
         };
         assert_eq!(name, "power_changed");
         assert_eq!(args.get("on").unwrap(), &json!(true));
+    }
+
+    /// A set refusing the token says so, once, and in words somebody can act on.
+    ///
+    /// This is what a VIZIO does when its pairing has stopped being accepted, and it went
+    /// unreported for as long as the driver has shipped: `on_event` read `ITEMS`, a refusal
+    /// carries none, so every request answered `REQUIRES_PAIRING` and the driver said nothing.
+    /// The only sign was core's own `… answered 403 to GET` against a device holding a token.
+    #[test]
+    fn a_refused_pairing_is_reported_rather_than_ignored() {
+        let driver = Vizio;
+        let mut inst = paired();
+        // Measured on a V505-H9: `/menu_native/…` answers 403 and `/key_command/` 401, both
+        // `REQUIRES_PAIRING`. Either has to count.
+        for (status, path) in [(403u64, "menu_native"), (401, "key_command")] {
+            let mut a = Args::new();
+            a.insert("status".into(), json!(status));
+            a.insert(
+                "body".into(),
+                json!({ "STATUS": { "RESULT": "REQUIRES_PAIRING", "DETAIL": "Pairing is required" } }),
+            );
+            inst.scratch.remove(NAGGED);
+            let calls = driver.on_event(&mut inst, 0, "http_response", &a);
+            let [HostCall::Log { level, msg }] = calls.as_slice() else {
+                panic!("expected one warning for {path} {status}, got {calls:?}");
+            };
+            assert_eq!(level, "warn");
+            assert!(msg.contains("setup"), "and it says what to do: {msg}");
+
+            // Every poll takes this path while the pairing is stale. Saying it once is the
+            // difference between an explanation and a log nobody can read.
+            assert!(
+                driver.on_event(&mut inst, 0, "http_response", &a).is_empty(),
+                "said twice",
+            );
+        }
+
+        // And an ordinary reply is not mistaken for one, nor does it keep the warning silenced.
+        let mut ok = Args::new();
+        ok.insert("status".into(), json!(200));
+        ok.insert("body".into(), json!({ "ITEMS": [{ "VALUE": 1 }] }));
+        let calls = driver.on_event(&mut inst, 0, "http_response", &ok);
+        assert!(
+            calls.iter().any(|c| matches!(c, HostCall::Notify { name, .. } if name == "power_changed")),
+            "a power reading still reads as one: {calls:?}",
+        );
+        assert!(!inst.scratch.contains_key(NAGGED), "and the set answering clears the nag");
     }
 
     #[test]
