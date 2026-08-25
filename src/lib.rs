@@ -637,12 +637,14 @@ impl DriverModule for Vizio {
                 return out;
             }
 
-            if let Some(id) = Self::id_for_name(name) {
-                let mut a = Args::new();
-                a.insert("connection".into(), json!(id));
-                return vec![HostCall::notify(TV, "input_changed", a)];
-            }
-            return Vec::new();
+            // `0` for SMARTCAST, WatchFree+ and AirPlay: the set is on its own apps, which is
+            // no connection at all. Said out loud rather than passed over in silence — staying
+            // quiet left core believing the set was still on the jack it had left, which draws
+            // a dead cable as carrying on the connections canvas and sends a d-pad press at the
+            // box behind that jack instead of at the launcher actually on screen.
+            let mut a = Args::new();
+            a.insert("connection".into(), json!(Self::id_for_name(name).unwrap_or(0)));
+            return vec![HostCall::notify(TV, "input_changed", a)];
         }
 
         Vec::new()
@@ -1591,7 +1593,33 @@ mod tests {
         let driver = Vizio;
         let mut inst = Instance::default();
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("Videocore", 1));
-        assert!(calls.is_empty(), "a custom name matches nothing, got {calls:?}");
+        let [HostCall::Notify { args, .. }] = calls.as_slice() else {
+            panic!("expected input_changed, got {calls:?}");
+        };
+        assert_eq!(
+            args.get("connection").unwrap(),
+            &json!(0),
+            "a name that matches no jack is no jack — never the last one that did"
+        );
+    }
+
+    /// The set on its own launcher is on no connection, and says so.
+    ///
+    /// Caught live: a television left on HDMI-2 and then sent home with its own remote went on
+    /// reporting HDMI-2 for the rest of the day, because a name matching no jack reported
+    /// nothing at all. The connections canvas drew the cable behind that jack as carrying, and
+    /// `showing_on_sink` sent a d-pad press at the box on the other end of it rather than at
+    /// the launcher on screen.
+    #[test]
+    fn the_sets_own_launcher_is_reported_as_no_connection() {
+        let driver = Vizio;
+        let mut inst = Instance::default();
+        let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("SMARTCAST", 7));
+        let [HostCall::Notify { name, args, .. }] = calls.as_slice() else {
+            panic!("expected input_changed, got {calls:?}");
+        };
+        assert_eq!(name, "input_changed");
+        assert_eq!(args.get("connection").unwrap(), &json!(0));
     }
 
     #[test]
