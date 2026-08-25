@@ -1,6 +1,7 @@
 //! VIZIO SmartCast TVs, over the local HTTPS API built into the set, port 7345 (older
-//! firmware: 9000 — announced in `_viziocast._tcp`'s SRV record and followed through pairing,
-//! rather than assumed; see `PAIRING_PORT`). Self-signed certificate, wrong CN — core accepts it for a bare IP the same
+//! firmware: 9000 — announced by `_viziocast._tcp` and followed through pairing rather than
+//! assumed; see `PAIRING_PORT` and `announced_port`, and note that a *different* service on the
+//! same television announces a port that is not this one). Self-signed certificate, wrong CN — core accepts it for a bare IP the same
 //! way it accepts every other LAN bridge's; see `Tls::LOCAL` in `core`.
 //!
 //! ```text
@@ -139,6 +140,63 @@ const PENDING_INPUT: &str = "pending_input";
 /// record, the way a Companion link and a HAP accessory do, and somebody typing an address by
 /// hand can write `10.0.0.5:9000`.
 const PAIRING_PORT: u64 = 7345;
+
+/// Why a `SetupStep::Fetch` did not come back with anything to read, in core's own words.
+///
+/// Core answers a failed request with `error` and `status: 0` and **no `response` key** — a
+/// refused connection is data, not a crash, because a driver waiting on a link button expects
+/// to be rebuffed for a while. This driver read only `response`, so every transport failure —
+/// a set asleep, a wrong VLAN, a TLS handshake refused, a port nothing listens on — arrived as
+/// an empty body and was reported as "did not answer as a VIZIO SmartCast TV. Check the
+/// address", which pointed the one person who could fix it at the one thing that was right.
+///
+/// The same mistake this flow already corrected once for `BLOCKED`, and did not generalise.
+/// A non-200 counts too: a set answering 404 has answered, and saying so beats saying nothing.
+fn why_no_answer(input: &Args) -> Option<String> {
+    if let Some(error) = input.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+        return Some(error.to_string());
+    }
+    match input.get("status").and_then(Value::as_u64) {
+        Some(200) | None => None,
+        Some(0) => Some("the request did not complete".into()),
+        Some(status) => Some(format!("the TV answered HTTP {status}")),
+    }
+}
+
+/// The SmartCast API port a discovery sighting announced, if that sighting is in a position to
+/// know it.
+///
+/// `candidate.port` is the SRV port of **whichever service matched**, and this driver's manifest
+/// claims two. `_viziocast._tcp` is VIZIO's own service and its port is the one pairing wants —
+/// that is what reading it was for, since a set on the older firmware answers on 9000 rather
+/// than 7345. `_airplay._tcp` is a different service on the same television announcing
+/// **7000**, which has nothing to do with SmartCast: pairing against it hangs until the connect
+/// times out, and the flow then reported that the set "did not answer as a VIZIO SmartCast TV.
+/// Check the address" — about a television at the right address, answering perfectly, on a port
+/// nobody had typed.
+///
+/// Which of the two a set arrives under is not this driver's choice and not stable: core keeps
+/// one sighting per address, so a television announcing both is filed under whichever the survey
+/// reached first. So the port is read where it means something and ignored where it does not.
+///
+/// `_viziocast._tcp`'s TXT says it a second time and more precisely — `hsp` is the HTTPS port,
+/// `hp` the plain one — so that is preferred over the SRV port where it is present. Measured on
+/// a V505-H9: `hp=7346 hsp=7345`, and the SRV port agreeing at 7345.
+fn announced_port(candidate: &Value) -> Option<u64> {
+    let service = candidate.get("service").and_then(Value::as_str).unwrap_or_default();
+    if !service.starts_with("_viziocast") {
+        return None;
+    }
+    candidate
+        .get("txt")
+        .and_then(|txt| txt.get("hsp"))
+        .and_then(|hsp| match hsp {
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            other => other.as_u64(),
+        })
+        .or_else(|| candidate.get("port").and_then(Value::as_u64))
+        .filter(|p| *p > 0)
+}
 
 /// Split a typed `host:port`, leaving a bare host alone. IPv6 is not attempted: a set is
 /// reached by a DHCP address on a home LAN, and a literal `[::1]:9000` here would be inventing
@@ -552,12 +610,9 @@ impl Vizio {
                     .and_then(|c| c.get("address"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                // What the SRV record said, not what this driver assumes. A set on the older
-                // firmware answers on 9000, and every URL below used to spell 7345.
-                let found_port = candidate
-                    .and_then(|c| c.get("port"))
-                    .and_then(Value::as_u64)
-                    .filter(|p| *p > 0);
+                // What the SRV record said, not what this driver assumes — but only from the
+                // service that owns the number. See `announced_port`.
+                let found_port = candidate.and_then(announced_port);
                 // What the set calls itself. A television announces the name somebody gave it
                 // when they set it up — "Living Room" — and that is a better name for it in the
                 // tree than the model with an IP address after it.
@@ -687,12 +742,31 @@ impl Vizio {
                             }),
                         );
                     }
+                    // Nothing came back at all. Core knows why and said so; repeating its
+                    // words beats inventing a friendlier reason that sends somebody to check
+                    // an address that was never wrong.
+                    if let Some(why) = why_no_answer(input) {
+                        return (
+                            SetupStep::Failed {
+                                reason: format!(
+                                    "could not reach {address} on port {port}: {why}. If the \
+                                     address is right, the set may be asleep, or SmartCast may \
+                                     be on a different port — Settings → Network → Network \
+                                     Connection shows the address, and an address can be typed \
+                                     as `{address}:9000` to say which port."
+                                ),
+                            },
+                            Value::Null,
+                        );
+                    }
                     return (
                         SetupStep::Failed {
                             reason: if result.is_empty() {
                                 format!(
-                                    "{address} did not answer as a VIZIO SmartCast TV. Check \
-                                     the address under Settings → Network → Network Connection."
+                                    "{address} answered on port {port}, but not as a VIZIO \
+                                     SmartCast TV — nothing in the reply names a pairing \
+                                     token. Check the address under Settings → Network → \
+                                     Network Connection."
                                 )
                             } else {
                                 // Its own word for it. A driver inventing a friendlier reason
@@ -765,6 +839,21 @@ impl Vizio {
                 let response = input.get("response").cloned().unwrap_or(Value::Null);
                 let Some(token) = response.get("ITEM").and_then(|i| i.get("AUTH_TOKEN")).and_then(Value::as_str)
                 else {
+                    // Nothing came back, so nothing was judged. Without this the set going to
+                    // sleep between showing a code and being sent one reads as a mistyped code,
+                    // and the flow answers it by cancelling a pairing over the same dead link.
+                    if let Some(why) = why_no_answer(input) {
+                        return (
+                            SetupStep::Failed {
+                                reason: format!(
+                                    "the code could not be sent to {address} on port {port}: \
+                                     {why}. Nothing is wrong with the code — start again once \
+                                     the set is reachable."
+                                ),
+                            },
+                            Value::Null,
+                        );
+                    }
                     // A wrong code is not the end of the flow — it is a typo. But the set keeps
                     // the pairing it started, and refuses to open another while it stands, so
                     // simply saying "start over" left somebody pressing Add against a `BLOCKED`
@@ -879,6 +968,70 @@ mod seeded_tests {
         assert!(request.url.starts_with("https://192.168.1.175:7345/pairing/start"), "{}", request.url);
     }
 
+    /// A television announcing more than one service must not be paired on the wrong one's port.
+    ///
+    /// The bug this driver shipped: the manifest claims `_viziocast._tcp` **and**
+    /// `_airplay._tcp`, core keeps one sighting per address, and a V505-H9 at 192.168.1.175 was
+    /// filed under AirPlay — whose SRV port is 7000. Pairing went to `https://…:7000`, hung
+    /// until the connect timed out, and the flow reported that the set "did not answer as a
+    /// VIZIO SmartCast TV. Check the address", about a television at the right address
+    /// answering perfectly on 7345.
+    #[test]
+    fn a_port_announced_by_a_different_service_is_not_the_smartcast_port() {
+        let step = start(json!({
+            "mdns_candidates": [{
+                "address": "192.168.1.175", "name": "Living Room",
+                "service": "_airplay._tcp", "port": 7000,
+            }]
+        }));
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert!(
+            request.url.starts_with("https://192.168.1.175:7345/pairing/start"),
+            "AirPlay's 7000 is not SmartCast's port: {}",
+            request.url,
+        );
+    }
+
+    /// `_viziocast._tcp` says the port twice, and the TXT says it more precisely: `hsp` is the
+    /// HTTPS port and `hp` the plain one. Measured on a V505-H9 — `hp=7346 hsp=7345`.
+    #[test]
+    fn the_txt_records_https_port_beats_the_srv_port() {
+        let step = start(json!({
+            "mdns_candidates": [{
+                "address": "192.168.1.175", "service": "_viziocast._tcp", "port": 7346,
+                "txt": { "hp": "7346", "hsp": "9000" },
+            }]
+        }));
+        let SetupStep::Fetch { request, .. } = step else { panic!("expected a fetch: {step:?}") };
+        assert!(request.url.starts_with("https://192.168.1.175:9000/"), "{}", request.url);
+    }
+
+    /// A transport failure is not a television refusing to be a television.
+    ///
+    /// Core answers a failed request with `error` and no `response`, and reading only
+    /// `response` turned every one of them — a set asleep, a wrong VLAN, a port nothing listens
+    /// on — into "did not answer as a VIZIO SmartCast TV. Check the address", which is the one
+    /// thing that was right.
+    #[test]
+    fn a_request_that_never_arrived_is_reported_as_one() {
+        let (_, state) = Vizio.discover(
+            "vizio.tv",
+            &json!({ "mdns_candidates": [{ "address": "192.168.1.175" }] }),
+            &Args::new(),
+        );
+        let mut failed = Args::new();
+        failed.insert("status".into(), json!(0));
+        failed.insert("error".into(), json!("timeout: connect"));
+        let (step, _) = Vizio.setup("vizio.tv", &state, &failed);
+        let SetupStep::Failed { reason } = step else { panic!("expected a failure: {step:?}") };
+        assert!(reason.contains("timeout: connect"), "core's own words: {reason}");
+        assert!(reason.contains("7345"), "and which port it tried: {reason}");
+        assert!(
+            !reason.contains("did not answer as a VIZIO"),
+            "the set never got the chance to answer as anything: {reason}",
+        );
+    }
+
     /// Older firmware answers on 9000, and every pairing URL used to spell 7345 — so a set on
     /// it could not be paired at all, and the driver's own header comment had said so since it
     /// was written. `_viziocast._tcp` announces the real port; this follows it, and records it
@@ -887,7 +1040,11 @@ mod seeded_tests {
     fn a_set_on_the_older_firmware_pairs_on_the_port_it_announced() {
         let seed = json!({
             "mdns_candidates": [
-                { "address": "192.168.1.175", "name": "Den", "port": 9000 }
+                // `service` is what makes the port trustworthy — see `announced_port`. Core
+                // always sends it; a fixture that left it out was the only reason this passed
+                // while the airplay case below did not.
+                { "address": "192.168.1.175", "name": "Den", "port": 9000,
+                  "service": "_viziocast._tcp" }
             ]
         });
         let (step, state) = Vizio.discover("vizio.tv", &seed, &Args::new());
