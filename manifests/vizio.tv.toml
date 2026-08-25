@@ -66,6 +66,18 @@ type = "string"
 required = true
 tooltip = "IP address of the TV. Settings → Network → Network Connection shows it."
 
+# SmartCast pushes nothing: the set answers when asked and never volunteers. So a television
+# somebody turned on with its own remote, or an input changed from the set's own menu, is stale
+# here until core asks again — and `on_bind`, which core re-runs on this interval, is the asking.
+[[property]]
+name = "Poll interval"
+type = "ranged_int"
+min = 5
+max = 900
+default = 10
+unit = "s"
+tooltip = "How often to ask the set where it stands. Local, so this can be seconds."
+
 [[property]]
 name = "Auth Token"
 type = "password"

@@ -507,6 +507,18 @@ impl DriverModule for Vizio {
 
         let mut out = Vec::new();
         out.extend(Self::send_key(inst, key));
+        // Having asked, ask what happened. A power command with nothing behind it leaves the
+        // house believing whatever it believed before — and `Runtime::showing_on_sink` refuses
+        // to route a d-pad press at a screen it thinks is off, so a television turned on would
+        // stop taking arrows until the next poll came round.
+        //
+        // It may still read the old value: a set takes a moment, and `warmup_ms` is the same
+        // fact from the pathfinder's side. That is the honest failure — a stale reading that
+        // the next poll corrects — rather than a claim that is wrong for as long as the set
+        // stays off.
+        if matches!(cmd, "on" | "off" | "power_toggle") {
+            out.extend(Self::get(inst, "/state/device/power_mode"));
+        }
         match cmd {
             "play" => {
                 let mut a = Args::new();
@@ -518,14 +530,16 @@ impl DriverModule for Vizio {
                 a.insert("state".into(), json!(if cmd == "pause" { "paused" } else { "stopped" }));
                 out.push(HostCall::notify(MEDIA, "transport_changed", a));
             }
-            "on" | "off" => {
-                let mut a = Args::new();
-                a.insert("on".into(), json!(cmd == "on"));
-                out.push(HostCall::notify(TV, "power_changed", a));
-            }
-            // power_toggle, volume_up/down, mute_toggle: no optimiztic notify. Which way a
-            // toggle just went, or where the level landed, is a guess this driver is not in a
-            // better position to make than reading the TV back.
+            // Nothing optimistic here, power included. Sending the on code is not evidence a
+            // television came on — it may be unplugged, or the code may have landed while the
+            // set was still deciding — and a house that took the command for the outcome would
+            // route a room through a dark screen and call it working. `/state/device/power_mode`
+            // is the set's own answer, read on every bind and, through the `Poll interval`
+            // property, on every poll. It is the only thing here that writes `on`.
+            //
+            // Which way a toggle went, or where a volume landed, was already left to the set
+            // for the same reason. This is that rule applied to the one command that had an
+            // exception.
             _ => {}
         }
         out
@@ -1366,21 +1380,41 @@ mod tests {
         );
     }
 
+    /// Power on sends the key and claims nothing.
+    ///
+    /// The key code is from the table the module doc cites. The *absence* of a notification is
+    /// the part worth a test: sending the on code is not evidence a television came on, and a
+    /// house that took the command for the outcome would route a room through a dark screen and
+    /// report it as working. `/state/device/power_mode` is the only thing that writes `on` —
+    /// read on every bind, and on every poll through the `Poll interval` property.
     #[test]
-    fn power_on_sends_the_documented_key_code() {
+    fn power_on_sends_the_documented_key_code_and_claims_nothing() {
         let driver = Vizio;
         let mut inst = Instance::default();
         inst.properties.insert("Address".into(), json!("10.0.0.5"));
         inst.properties.insert("Auth Token".into(), json!("tok"));
         let calls = driver.on_command(&mut inst, TV, "on", &Args::new());
-        let [HostCall::Http(req), HostCall::Notify { .. }] = calls.as_slice() else {
-            panic!("expected an http call and a notify, got {calls:?}");
+        // The key, and a question about what it did. Never a claim.
+        let [HostCall::Http(req), HostCall::Http(read)] = calls.as_slice() else {
+            panic!("the key and a readback, got {calls:?}");
         };
+        assert!(read.url.ends_with("/state/device/power_mode"), "{}", read.url);
+        assert!(
+            !calls.iter().any(|c| matches!(c, HostCall::Notify { name, .. } if name == "power_changed")),
+            "the command is not the outcome: {calls:?}",
+        );
         assert!(req.url.ends_with("/key_command/"));
         assert!(req.headers.iter().any(|(k, v)| k == "AUTH" && v == "tok"));
         let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["KEYLIST"][0]["CODESET"], 11);
         assert_eq!(body["KEYLIST"][0]["CODE"], 1);
+
+        // And every bind asks where the set actually stands, because nothing else will.
+        let calls = driver.on_bind(&mut paired());
+        assert!(
+            calls.iter().any(|c| matches!(c, HostCall::Http(r) if r.url.contains("power_mode"))),
+            "{calls:?}",
+        );
     }
 
     #[test]
