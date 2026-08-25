@@ -723,34 +723,23 @@ impl DriverModule for Vizio {
             a.insert("connection".into(), json!(Self::id_for_name(name).unwrap_or(0)));
             let mut out = vec![HostCall::notify(TV, "input_changed", a)];
 
-            // And what is on the set's own player, where the set is on it. See
-            // `built_in_source`: AirPlay is a source this house cannot select and can perfectly
-            // well report, so the room says what it is showing instead of falling back to the
-            // name of the launcher.
+            // Which of the set's own sources it is on, on the screen and nowhere else.
             //
-            // Cleared rather than left behind on the way out. A set that went from AirPlay to
-            // HDMI 2 would otherwise still be reported as playing AirPlay, on an input that has
-            // a cable in it — and `null` rather than `""`, because every screen reads an absent
-            // value as "nothing playing" and an empty string as a title it should draw.
-            let on = Self::built_in_source(name);
-            out.push(match on {
-                Some(source) => {
-                    let mut a = Args::new();
-                    a.insert("app".into(), json!(source));
-                    HostCall::notify(MEDIA, "app_changed", a)
-                }
-                None => HostCall::SetState {
-                    proxy: MEDIA,
-                    key: "app".into(),
-                    value: Value::Null,
-                },
-            });
-            // And on the screen, beside the jacks it is listed with. The media player's `app`
-            // above is what the *room* is watching; this is which of the set's own sources the
-            // *screen* is on, which is what its control surface draws — an empty string on a
-            // jack, so a television that moved back to HDMI 2 stops showing AirPlay as lit.
+            // Deliberately *not* the media player's `app`. That is what the room is watching,
+            // and it is read by every resident screen: reporting AirPlay there put it on the
+            // on-screen display as a thing among the channels, which it is not. Nobody can
+            // select it, nothing is wired to it, and a tile for it on a television is a tile
+            // that can only disappoint.
+            //
+            // What it is instead is one line on the set's own input list, beside the jacks it
+            // sits next to on the television itself — an installer's answer to "what is this
+            // thing showing", not a resident's way to choose it. Empty on a jack, so a set that
+            // moved back to HDMI 2 stops showing AirPlay as lit.
             let mut a = Args::new();
-            a.insert("source".into(), json!(on.unwrap_or_default()));
+            a.insert(
+                "source".into(),
+                json!(Self::built_in_source(name).unwrap_or_default()),
+            );
             out.push(HostCall::notify(TV, "source_changed", a));
             return out;
         }
@@ -1689,10 +1678,10 @@ mod tests {
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("HDMI-2", 99));
         // And what the set's own player is showing, cleared — see
         // `a_built_in_source_is_reported_as_what_the_set_is_showing`.
-        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. },
-             HostCall::Notify { name: source, .. }] = calls.as_slice()
+        let [HostCall::Notify { name, args, .. }, HostCall::Notify { name: source, .. }] =
+            calls.as_slice()
         else {
-            panic!("expected input_changed, the app cleared, and the screen's source, got {calls:?}");
+            panic!("expected input_changed and the screen's own source, got {calls:?}");
         };
         assert_eq!(source, "source_changed");
         assert_eq!(name, "input_changed");
@@ -1704,11 +1693,16 @@ mod tests {
     /// A source the set has and the house cannot pick: AirPlay.
     ///
     /// Somebody throws a film at the television from a phone and the set switches itself. There
-    /// is no command that does that and nothing to offer in a list — but there is an answer to
-    /// "what is this room watching", and it was going unsaid: the room fell back to naming the
-    /// launcher while the set showed something else entirely.
+    /// is no command that does that and nothing to offer in a list — but the set's own input
+    /// list says AirPlay, and a control surface drawing that list should say it too rather than
+    /// showing a television that appears to be on nothing.
+    ///
+    /// On the *screen*, and nowhere else. The media player's `app` is what the room is watching
+    /// and every resident screen reads it, so reporting AirPlay there put it on the television's
+    /// own display as a thing among the channels — which nobody can select, nothing is wired to,
+    /// and a tile for it can only disappoint.
     #[test]
-    fn a_built_in_source_is_reported_as_what_the_set_is_showing() {
+    fn a_built_in_source_is_reported_on_the_screen_and_not_to_the_room() {
         let driver = Vizio;
         let reading = |name: &str| {
             let mut a = Args::new();
@@ -1716,43 +1710,46 @@ mod tests {
             a.insert("body".into(), json!({ "ITEMS": [{ "VALUE": name, "HASHVAL": 1 }] }));
             driver.on_event(&mut paired(), 0, "http_response", &a)
         };
-        let app_of = |calls: &[HostCall]| -> Option<Value> {
+        let source_of = |calls: &[HostCall]| -> Option<Value> {
             calls.iter().find_map(|c| match c {
-                HostCall::Notify { proxy, name, args } if *proxy == MEDIA && name == "app_changed" => {
-                    args.get("app").cloned()
-                }
-                HostCall::SetState { proxy, key, value } if *proxy == MEDIA && key == "app" => {
-                    Some(value.clone())
+                HostCall::Notify { proxy, name, args } if *proxy == TV && name == "source_changed" => {
+                    args.get("source").cloned()
                 }
                 _ => None,
             })
         };
 
-        assert_eq!(app_of(&reading("AirPlay")), Some(json!("AirPlay")));
+        assert_eq!(source_of(&reading("AirPlay")), Some(json!("AirPlay")));
+        assert_eq!(source_of(&reading("WatchFree+")), Some(json!("WatchFree+")));
 
-        assert_eq!(app_of(&reading("WatchFree+")), Some(json!("WatchFree+")));
+        // The launcher is the home screen, not a source on it.
+        assert_eq!(source_of(&reading("SMARTCAST")), Some(json!("")));
 
         // A renamed HDMI port matches no jack either — see the `CUSTOM_NAME` note in the module
-        // doc — and must not become an app called Videocore. Unrecognised stays unclaimed.
-        assert_eq!(app_of(&reading("Videocore")), Some(Value::Null));
+        // doc — and must not become a source called Videocore.
+        assert_eq!(source_of(&reading("Videocore")), Some(json!("")));
 
-        // The launcher is the home screen, not an app called SmartCast. Cleared, and `null`
-        // rather than `""` — every screen reads an absent value as "nothing playing" and an
-        // empty string as a title to draw.
-        assert_eq!(app_of(&reading("SMARTCAST")), Some(Value::Null));
+        // And emptied on the way back to a jack, so a set on HDMI 2 stops showing AirPlay lit.
+        assert_eq!(source_of(&reading("HDMI-2")), Some(json!("")));
 
-        // And a real jack clears it too, so a set that went from AirPlay to HDMI 2 does not go
-        // on being reported as playing AirPlay over a cable.
-        assert_eq!(app_of(&reading("HDMI-2")), Some(Value::Null));
-
-        // It is never launchable. Nothing here touches `apps`, which is the list a room offers
-        // and the only thing `launch_app` will accept — there is no command that puts a
-        // television on AirPlay, and offering one would be a tile that does nothing.
-        assert!(
-            !reading("AirPlay")
-                .iter()
-                .any(|c| matches!(c, HostCall::Notify { name, .. } if name == "apps_changed")),
-        );
+        // Nothing about any of this reaches the room. `app` is what a resident screen draws as
+        // what is playing, and `apps` is the list it can choose from; a source the house cannot
+        // select belongs in neither.
+        for name in ["AirPlay", "SMARTCAST", "HDMI-2"] {
+            assert!(
+                !reading(name).iter().any(|c| matches!(
+                    c,
+                    HostCall::Notify { name, .. } if name == "app_changed" || name == "apps_changed"
+                )),
+                "{name} touched the room's view of what is playing",
+            );
+            assert!(
+                !reading(name)
+                    .iter()
+                    .any(|c| matches!(c, HostCall::SetState { key, .. } if key == "app")),
+                "{name} touched the room's view of what is playing",
+            );
+        }
     }
 
     #[test]
@@ -1762,12 +1759,11 @@ mod tests {
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("Videocore", 1));
         // And nothing claimed about what is playing: a renamed jack is a jack, not an app
         // called Videocore. See `built_in_source`.
-        let [HostCall::Notify { args, .. }, HostCall::SetState { value, .. },
-             HostCall::Notify { name: source, .. }] = calls.as_slice()
+        let [HostCall::Notify { args, .. }, HostCall::Notify { name: source, .. }] =
+            calls.as_slice()
         else {
-            panic!("expected input_changed, the app cleared, and the screen's source, got {calls:?}");
+            panic!("expected input_changed and the screen's own source, got {calls:?}");
         };
-        assert_eq!(value, &Value::Null);
         assert_eq!(source, "source_changed");
         assert_eq!(
             args.get("connection").unwrap(),
@@ -1790,10 +1786,10 @@ mod tests {
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("SMARTCAST", 7));
         // The launcher is the home screen, not an app called SmartCast: no connection, and
         // nothing playing.
-        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. },
-             HostCall::Notify { name: source, .. }] = calls.as_slice()
+        let [HostCall::Notify { name, args, .. }, HostCall::Notify { name: source, .. }] =
+            calls.as_slice()
         else {
-            panic!("expected input_changed, the app cleared, and the screen's source, got {calls:?}");
+            panic!("expected input_changed and the screen's own source, got {calls:?}");
         };
         assert_eq!(source, "source_changed");
         assert_eq!(name, "input_changed");
