@@ -314,6 +314,46 @@ impl Vizio {
         }
     }
 
+    /// The set's own source this reading names, if it is one rather than a jack.
+    ///
+    /// A SmartCast television has sources that are not inputs and are not launchable either.
+    /// AirPlay is the one that matters: somebody throws a film at the set from a phone, the set
+    /// switches itself to it, and until this the house had no word for what it was showing —
+    /// `id_for_name` answers `None` for every one of these, which is right about there being no
+    /// jack and says nothing about what is on screen.
+    ///
+    /// Reported as the media player's `app`, which is what it is: the thing in the foreground on
+    /// the set's own player. That also settles the half nobody should have to think about — it
+    /// never touches `apps`, the launchable list, so it shows as what the room is watching and
+    /// can never be *chosen*. There is no command that puts a television on AirPlay; a phone
+    /// does that.
+    ///
+    /// **Named, not inferred.** The tempting rule is "anything that is not a jack is a built-in
+    /// source", and it is wrong in the case this driver already knows about: `CUSTOM_NAME`. A
+    /// reading answers with what somebody renamed an input to, so an HDMI port called
+    /// `Videocore` matches no jack either — and reporting it as an app would put a made-up
+    /// application on screen for a set that is showing a cable. Anything unrecognised stays what
+    /// it was: no connection, and nothing claimed about what is playing.
+    ///
+    /// `SMARTCAST` and `CAST` are absent deliberately. They are the launcher itself — the home
+    /// screen, which is "nothing playing" rather than an app called SmartCast.
+    ///
+    /// ponytail: a fixed list, so a source VIZIO adds later reads as unrecognised until this is
+    /// updated. The set's own `current_inputs` carries the answer — its non-jack entries are
+    /// exactly these — and reading it would make this self-maintaining. Not done because it
+    /// needs a paired set to check the CNAMEs against, and guessing them is how the list would
+    /// be wrong in a way nothing catches.
+    const BUILT_IN_SOURCES: &'static [&'static str] = &["AIRPLAY", "WATCHFREE+", "WATCHFREE"];
+
+    fn built_in_source(name: &str) -> Option<&str> {
+        let name = name.trim();
+        let upper = name.to_ascii_uppercase();
+        Self::BUILT_IN_SOURCES
+            .iter()
+            .any(|known| *known == upper)
+            .then_some(name)
+    }
+
     /// What kind of cable an input takes, for the pathfinder's own vocabulary.
     fn signal_class(cname: &str) -> &'static str {
         if cname.starts_with("hdmi") {
@@ -644,7 +684,30 @@ impl DriverModule for Vizio {
             // box behind that jack instead of at the launcher actually on screen.
             let mut a = Args::new();
             a.insert("connection".into(), json!(Self::id_for_name(name).unwrap_or(0)));
-            return vec![HostCall::notify(TV, "input_changed", a)];
+            let mut out = vec![HostCall::notify(TV, "input_changed", a)];
+
+            // And what is on the set's own player, where the set is on it. See
+            // `built_in_source`: AirPlay is a source this house cannot select and can perfectly
+            // well report, so the room says what it is showing instead of falling back to the
+            // name of the launcher.
+            //
+            // Cleared rather than left behind on the way out. A set that went from AirPlay to
+            // HDMI 2 would otherwise still be reported as playing AirPlay, on an input that has
+            // a cable in it — and `null` rather than `""`, because every screen reads an absent
+            // value as "nothing playing" and an empty string as a title it should draw.
+            out.push(match Self::built_in_source(name) {
+                Some(source) => {
+                    let mut a = Args::new();
+                    a.insert("app".into(), json!(source));
+                    HostCall::notify(MEDIA, "app_changed", a)
+                }
+                None => HostCall::SetState {
+                    proxy: MEDIA,
+                    key: "app".into(),
+                    value: Value::Null,
+                },
+            });
+            return out;
         }
 
         Vec::new()
@@ -1579,8 +1642,11 @@ mod tests {
         let driver = Vizio;
         let mut inst = Instance::default();
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("HDMI-2", 99));
-        let [HostCall::Notify { name, args, .. }] = calls.as_slice() else {
-            panic!("expected input_changed, got {calls:?}");
+        // And what the set's own player is showing, cleared — see
+        // `a_built_in_source_is_reported_as_what_the_set_is_showing`.
+        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. }] = calls.as_slice()
+        else {
+            panic!("expected input_changed and the app cleared, got {calls:?}");
         };
         assert_eq!(name, "input_changed");
         assert_eq!(args.get("connection").unwrap(), &json!(1002));
@@ -1588,14 +1654,72 @@ mod tests {
 
     /// An input somebody renamed in the TV's own settings still answers its stock `NAME` on a
     /// reading — `CUSTOM_NAME` is cosmetic and matched on nothing.
+    /// A source the set has and the house cannot pick: AirPlay.
+    ///
+    /// Somebody throws a film at the television from a phone and the set switches itself. There
+    /// is no command that does that and nothing to offer in a list — but there is an answer to
+    /// "what is this room watching", and it was going unsaid: the room fell back to naming the
+    /// launcher while the set showed something else entirely.
+    #[test]
+    fn a_built_in_source_is_reported_as_what_the_set_is_showing() {
+        let driver = Vizio;
+        let reading = |name: &str| {
+            let mut a = Args::new();
+            a.insert("status".into(), json!(200));
+            a.insert("body".into(), json!({ "ITEMS": [{ "VALUE": name, "HASHVAL": 1 }] }));
+            driver.on_event(&mut paired(), 0, "http_response", &a)
+        };
+        let app_of = |calls: &[HostCall]| -> Option<Value> {
+            calls.iter().find_map(|c| match c {
+                HostCall::Notify { proxy, name, args } if *proxy == MEDIA && name == "app_changed" => {
+                    args.get("app").cloned()
+                }
+                HostCall::SetState { proxy, key, value } if *proxy == MEDIA && key == "app" => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+        };
+
+        assert_eq!(app_of(&reading("AirPlay")), Some(json!("AirPlay")));
+
+        assert_eq!(app_of(&reading("WatchFree+")), Some(json!("WatchFree+")));
+
+        // A renamed HDMI port matches no jack either — see the `CUSTOM_NAME` note in the module
+        // doc — and must not become an app called Videocore. Unrecognised stays unclaimed.
+        assert_eq!(app_of(&reading("Videocore")), Some(Value::Null));
+
+        // The launcher is the home screen, not an app called SmartCast. Cleared, and `null`
+        // rather than `""` — every screen reads an absent value as "nothing playing" and an
+        // empty string as a title to draw.
+        assert_eq!(app_of(&reading("SMARTCAST")), Some(Value::Null));
+
+        // And a real jack clears it too, so a set that went from AirPlay to HDMI 2 does not go
+        // on being reported as playing AirPlay over a cable.
+        assert_eq!(app_of(&reading("HDMI-2")), Some(Value::Null));
+
+        // It is never launchable. Nothing here touches `apps`, which is the list a room offers
+        // and the only thing `launch_app` will accept — there is no command that puts a
+        // television on AirPlay, and offering one would be a tile that does nothing.
+        assert!(
+            !reading("AirPlay")
+                .iter()
+                .any(|c| matches!(c, HostCall::Notify { name, .. } if name == "apps_changed")),
+        );
+    }
+
     #[test]
     fn a_renamed_input_still_matches_on_its_stock_name() {
         let driver = Vizio;
         let mut inst = Instance::default();
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("Videocore", 1));
-        let [HostCall::Notify { args, .. }] = calls.as_slice() else {
-            panic!("expected input_changed, got {calls:?}");
+        // And nothing claimed about what is playing: a renamed jack is a jack, not an app
+        // called Videocore. See `built_in_source`.
+        let [HostCall::Notify { args, .. }, HostCall::SetState { value, .. }] = calls.as_slice()
+        else {
+            panic!("expected input_changed and the app cleared, got {calls:?}");
         };
+        assert_eq!(value, &Value::Null);
         assert_eq!(
             args.get("connection").unwrap(),
             &json!(0),
@@ -1615,8 +1739,11 @@ mod tests {
         let driver = Vizio;
         let mut inst = Instance::default();
         let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("SMARTCAST", 7));
-        let [HostCall::Notify { name, args, .. }] = calls.as_slice() else {
-            panic!("expected input_changed, got {calls:?}");
+        // The launcher is the home screen, not an app called SmartCast: no connection, and
+        // nothing playing.
+        let [HostCall::Notify { name, args, .. }, HostCall::SetState { .. }] = calls.as_slice()
+        else {
+            panic!("expected input_changed and the app cleared, got {calls:?}");
         };
         assert_eq!(name, "input_changed");
         assert_eq!(args.get("connection").unwrap(), &json!(0));
