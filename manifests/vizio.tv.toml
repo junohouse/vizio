@@ -26,7 +26,10 @@ id = 2
 type = "tv"
 primary = true
 name = "Screen"
-capabilities = { has_discrete_power = true, has_discrete_input = true, has_volume = true, has_discrete_mute = true }
+# `has_built_in_sources`: a SmartCast set can be told to show AirPlay the same way it is told to
+# show HDMI 2 — one endpoint, one two-step write, a different CNAME. Having them is not the same
+# as being able to switch to them, which is why the capability is separate from the list.
+capabilities = { has_discrete_power = true, has_discrete_input = true, has_volume = true, has_discrete_mute = true, has_built_in_sources = true }
 
 # SmartCast itself. Still id 1 though it is declared second: the ids are the driver's own
 # addressing, `MEDIA` and `TV` are 1 and 2 in `lib.rs`, and renumbering to match the reading

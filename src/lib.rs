@@ -156,6 +156,14 @@ const CURRENT_INPUTS: &str = "/menu_native/dynamic/tv_settings/devices/current_i
 /// switch and every one after it is refused, silently, with the TV simply not moving.
 const PENDING_INPUT: &str = "pending_input";
 
+/// The set's own sources, from the display name it shows to the `CNAME` a write takes.
+///
+/// Kept because the two vocabularies do not meet anywhere else. `built_in_sources` is what a
+/// screen draws and what `select_source` is answered with — `AirPlay` — and the write wants
+/// `airplay`, lowercase, the same asymmetry the module doc records for the jacks. Learned from
+/// `current_inputs` rather than hardcoded, so a source VIZIO adds arrives with its own spelling.
+const SOURCE_CNAMES: &str = "source_cnames";
+
 /// Whether the "your pairing is stale" warning has already been said for this instance.
 const NAGGED: &str = "nagged_pairing";
 
@@ -371,7 +379,7 @@ impl Vizio {
     /// a four-HDMI guess gives this three-port V-series a jack the pathfinder would otherwise
     /// happily route a room through. Only inputs the TV marks both `ENABLED` and `VISIBLE`
     /// count — the rest are placeholders it carries for hardware nobody owns.
-    fn report_inputs(value: &Value) -> Vec<HostCall> {
+    fn report_inputs(inst: &mut Instance, value: &Value) -> Vec<HostCall> {
         let Some(inputs) = value.as_array() else {
             return Vec::new();
         };
@@ -406,6 +414,7 @@ impl Vizio {
         // it, and a pathfinder handed one as a jack would solve a path to a socket that does not
         // exist. What they are worth is being shown beside the jacks on a control surface — a
         // television sitting on AirPlay should say so rather than looking like it is on nothing.
+        let mut cnames = driver_sdk::serde_json::Map::new();
         let sources: Vec<String> = inputs
             .iter()
             .filter(real)
@@ -419,9 +428,13 @@ impl Vizio {
                 // string. `SMARTCAST` is the launcher, not a source on it.
                 let name = i.get("NAME").and_then(Value::as_str)?.trim();
                 (!name.is_empty() && !matches!(name.to_ascii_uppercase().as_str(), "SMARTCAST" | "CAST"))
-                    .then(|| name.to_string())
+                    .then(|| {
+                        cnames.insert(name.to_string(), json!(cname));
+                        name.to_string()
+                    })
             })
             .collect();
+        inst.scratch.insert(SOURCE_CNAMES.into(), Value::Object(cnames));
 
         vec![
             HostCall::Connections { connections },
@@ -579,6 +592,51 @@ impl DriverModule for Vizio {
                 return Self::get(inst, CURRENT_INPUT).into_iter().collect();
             }
 
+            (TV, "select_source") => {
+                let Some(want) = args.get("source").and_then(Value::as_str).map(str::trim) else {
+                    return vec![HostCall::warn("vizio: select_source needs a source")];
+                };
+                // The `CNAME` behind the name a screen showed, learned from `current_inputs` —
+                // see `SOURCE_CNAMES`. Matched without case, because what comes back is what
+                // was drawn and what was drawn came from the set, and one of them being
+                // `WatchFree+` while the other is `watchfree+` is not a reason to refuse.
+                let Some(cname) = inst
+                    .scratch
+                    .get(SOURCE_CNAMES)
+                    .and_then(Value::as_object)
+                    .and_then(|m| {
+                        m.iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(want))
+                            .and_then(|(_, cname)| cname.as_str())
+                            .map(str::to_string)
+                    })
+                else {
+                    // Nothing has read the set's inputs yet, or it does not have this one.
+                    // Saying which it has turns a dead end into a retry that works.
+                    let known: Vec<String> = inst
+                        .scratch
+                        .get(SOURCE_CNAMES)
+                        .and_then(Value::as_object)
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    return vec![HostCall::warn(format!(
+                        "vizio: this set has no source called `{want}`{}",
+                        if known.is_empty() {
+                            " — it has not said what it has yet".to_string()
+                        } else {
+                            format!("; it has: {}", known.join(", "))
+                        }
+                    ))];
+                };
+                // The same two-step write a jack takes, for the same reason: the hashval is
+                // invalidated by the switch it authorises, so a cached one works exactly once.
+                // See `PENDING_INPUT` — and note this is `select_source` rather than
+                // `set_input` only because of what it *means*, not how it is sent. On the wire
+                // they are one endpoint.
+                inst.scratch.insert(PENDING_INPUT.into(), json!(cname));
+                return Self::get(inst, CURRENT_INPUT).into_iter().collect();
+            }
+
             (_, other) => return vec![HostCall::warn(format!("vizio: unhandled `{other}`"))],
         };
 
@@ -672,7 +730,7 @@ impl DriverModule for Vizio {
         // An array: the input list. Told apart from the two scalars below by shape, like every
         // other reply here — see the module doc.
         if value.is_array() {
-            return Self::report_inputs(value);
+            return Self::report_inputs(inst, value);
         }
 
         // A bare number: `power_mode`.
@@ -727,14 +785,15 @@ impl DriverModule for Vizio {
             //
             // Deliberately *not* the media player's `app`. That is what the room is watching,
             // and it is read by every resident screen: reporting AirPlay there put it on the
-            // on-screen display as a thing among the channels, which it is not. Nobody can
-            // select it, nothing is wired to it, and a tile for it on a television is a tile
-            // that can only disappoint.
+            // on-screen display as a thing among the channels, which it is not. Nothing is
+            // wired to AirPlay and no room is ever *routed* to it — the pathfinder has no path
+            // to a source with no cable.
             //
             // What it is instead is one line on the set's own input list, beside the jacks it
-            // sits next to on the television itself — an installer's answer to "what is this
-            // thing showing", not a resident's way to choose it. Empty on a jack, so a set that
-            // moved back to HDMI 2 stops showing AirPlay as lit.
+            // sits next to on the television itself. Somebody standing at the controls page can
+            // switch to it — see `select_source` — and that is a different act from a room
+            // being routed somewhere. Empty on a jack, so a set that moved back to HDMI 2 stops
+            // showing AirPlay as lit.
             let mut a = Args::new();
             a.insert(
                 "source".into(),
@@ -1690,17 +1749,86 @@ mod tests {
 
     /// An input somebody renamed in the TV's own settings still answers its stock `NAME` on a
     /// reading — `CUSTOM_NAME` is cosmetic and matched on nothing.
-    /// A source the set has and the house cannot pick: AirPlay.
+    /// Switching the set to one of its own sources.
     ///
-    /// Somebody throws a film at the television from a phone and the set switches itself. There
-    /// is no command that does that and nothing to offer in a list — but the set's own input
-    /// list says AirPlay, and a control surface drawing that list should say it too rather than
-    /// showing a television that appears to be on nothing.
+    /// The same endpoint and the same two-step write a jack takes — `current_input` with a
+    /// `CNAME`, after a fresh hashval, because the switch invalidates the hashval that
+    /// authorised it. What differs is only the vocabulary: the set draws `AirPlay` and takes
+    /// `airplay`, exactly the asymmetry the module doc records for `HDMI-2` and `hdmi2`.
+    ///
+    /// The mapping is learned from `current_inputs` rather than written down here, so a source
+    /// VIZIO adds arrives with its own spelling and nothing needs a release.
+    #[test]
+    fn one_of_the_sets_own_sources_can_be_selected() {
+        let driver = Vizio;
+        let mut inst = paired();
+
+        // Nothing read yet: refused, and it says why rather than writing a guess at the CNAME.
+        let mut a = Args::new();
+        a.insert("source".into(), json!("AirPlay"));
+        let calls = driver.on_command(&mut inst, TV, "select_source", &a);
+        assert!(
+            matches!(calls.as_slice(), [HostCall::Log { level, msg }]
+                if level == "warn" && msg.contains("has not said what it has yet")),
+            "{calls:?}",
+        );
+
+        // The set says what it has, and the CNAME behind each name comes with it.
+        let mut inputs = Args::new();
+        inputs.insert("status".into(), json!(200));
+        inputs.insert(
+            "body".into(),
+            json!({ "ITEMS": [{ "CNAME": "current_inputs", "VALUE": [
+                { "CNAME": "hdmi1",     "NAME": "HDMI-1",     "ENABLED": true, "VISIBLE": true },
+                { "CNAME": "cast",      "NAME": "SMARTCAST",  "ENABLED": true, "VISIBLE": true },
+                { "CNAME": "airplay",   "NAME": "AirPlay",    "ENABLED": true, "VISIBLE": true },
+                { "CNAME": "watchfree", "NAME": "WatchFree+", "ENABLED": true, "VISIBLE": true }
+            ] }] }),
+        );
+        driver.on_event(&mut inst, 0, "http_response", &inputs);
+
+        // Now it asks for a fresh hashval, holding the CNAME to spend it on.
+        let calls = driver.on_command(&mut inst, TV, "select_source", &a);
+        let [HostCall::Http(req)] = calls.as_slice() else {
+            panic!("expected the hashval read, got {calls:?}");
+        };
+        assert!(req.url.ends_with(CURRENT_INPUT), "{}", req.url);
+        assert_eq!(inst.scratch.get(PENDING_INPUT), Some(&json!("airplay")));
+
+        // And the reply spends it, writing the CNAME the set takes rather than the name it draws.
+        let calls = driver.on_event(&mut inst, 0, "http_response", &current_input("HDMI-1", 42));
+        let write = calls
+            .iter()
+            .find_map(|c| match c {
+                HostCall::Http(r) if r.method == "PUT" => Some(r),
+                _ => None,
+            })
+            .expect("the switch");
+        let body: Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["VALUE"], json!("airplay"), "the CNAME, not the name");
+        assert_eq!(body["HASHVAL"], json!(42), "and the hashval that just came back");
+
+        // A name the set never listed is refused, with the ones it did.
+        let mut nope = Args::new();
+        nope.insert("source".into(), json!("Netflix"));
+        let calls = driver.on_command(&mut inst, TV, "select_source", &nope);
+        assert!(
+            matches!(calls.as_slice(), [HostCall::Log { msg, .. }]
+                if msg.contains("AirPlay") && msg.contains("WatchFree+")),
+            "{calls:?}",
+        );
+    }
+
+    /// Where a built-in source is reported: on the screen, not to the room.
+    ///
+    /// Somebody throws a film at the television from a phone and the set switches itself. The
+    /// set's own input list says AirPlay, and a control surface drawing that list should say it
+    /// too rather than showing a television that appears to be on nothing.
     ///
     /// On the *screen*, and nowhere else. The media player's `app` is what the room is watching
     /// and every resident screen reads it, so reporting AirPlay there put it on the television's
-    /// own display as a thing among the channels — which nobody can select, nothing is wired to,
-    /// and a tile for it can only disappoint.
+    /// own display among the channels — where nothing is wired to it and no room can be routed
+    /// to it. Switching *at the set* is a different act, and has its own command.
     #[test]
     fn a_built_in_source_is_reported_on_the_screen_and_not_to_the_room() {
         let driver = Vizio;
