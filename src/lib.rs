@@ -285,13 +285,13 @@ impl Vizio {
         if let Some(n) = cname.strip_prefix("hdmi") {
             // 1001, 1002, … — matching the manifest's own numbering, so a set that reports its
             // inputs keeps the ids anything wired before this landed was using.
-            return n.parse::<LocalId>().ok().filter(|n| (1..=99).contains(n)).map(|n| 1000 + n);
+            return media::hdmi(n);
         }
         match cname {
-            "comp" => Some(1101),
+            "comp" => Some(media::COMPOSITE),
             // The antenna jack. `hwtuner` is the same radio reported a second time on this
             // firmware, always disabled, so it is filtered out before it gets here.
-            "tuner" => Some(1201),
+            "tuner" => Some(media::TUNER),
             _ => None,
         }
     }
@@ -299,10 +299,12 @@ impl Vizio {
     /// The `CNAME` a write takes for a connection id — the inverse of [`Self::connection_id`],
     /// and the reason ids are derived from names rather than positions.
     fn cname_for(id: u64) -> Option<String> {
-        match id {
-            1001..=1099 => Some(format!("hdmi{}", id - 1000)),
-            1101 => Some("comp".into()),
-            1201 => Some("tuner".into()),
+        if let Some(n) = media::hdmi_number(id) {
+            return Some(format!("hdmi{n}"));
+        }
+        match LocalId::try_from(id).ok()? {
+            media::COMPOSITE => Some("comp".into()),
+            media::TUNER => Some("tuner".into()),
             _ => None,
         }
     }
@@ -312,11 +314,11 @@ impl Vizio {
     /// module doc on why the API uses each in one direction only.
     fn id_for_name(name: &str) -> Option<LocalId> {
         if let Some(n) = name.strip_prefix("HDMI-") {
-            return n.parse::<LocalId>().ok().filter(|n| (1..=99).contains(n)).map(|n| 1000 + n);
+            return media::hdmi(n);
         }
         match name {
-            "COMP" => Some(1101),
-            "Antenna" => Some(1201),
+            "COMP" => Some(media::COMPOSITE),
+            "Antenna" => Some(media::TUNER),
             // SMARTCAST, WatchFree+, AirPlay: the set's own apps, not jacks anything is wired to.
             _ => None,
         }
@@ -362,17 +364,6 @@ impl Vizio {
             .then_some(name)
     }
 
-    /// What kind of cable an input takes, for the pathfinder's own vocabulary.
-    fn signal_class(cname: &str) -> &'static str {
-        if cname.starts_with("hdmi") {
-            "HDMI"
-        } else if cname == "comp" {
-            "COMPOSITE"
-        } else {
-            "RF_UHF_VHF"
-        }
-    }
-
     /// The inputs this set actually has, from a `current_inputs` reading.
     ///
     /// The only place this driver's connections come from — the manifest declares none, since
@@ -392,16 +383,10 @@ impl Vizio {
             .filter(real)
             .filter_map(|i| {
                 let cname = i.get("CNAME").and_then(Value::as_str)?;
-                Some(ConnectionDecl {
-                    id: Self::connection_id(cname)?,
-                    proxy: Some(TV),
-                    dir: Direction::Consumer,
-                    class: Self::signal_class(cname).into(),
-                    // The stock name, not `CUSTOM_NAME`: what somebody renamed an input to is
-                    // theirs to change, and a connection's name is what a project was wired
-                    // against.
-                    name: i.get("NAME").and_then(Value::as_str)?.to_string(),
-                })
+                // The stock name, not `CUSTOM_NAME`: what somebody renamed an input to is theirs
+                // to change, and a connection's name is what a project was wired against.
+                let name = i.get("NAME").and_then(Value::as_str)?;
+                Some(media::input(Self::connection_id(cname)?, TV, name))
             })
             .collect();
 
@@ -2118,6 +2103,10 @@ mod tests {
         // Apps have no id in either direction.
         assert_eq!(Vizio::connection_id("cast"), None);
         assert_eq!(Vizio::id_for_name("SMARTCAST"), None);
+        // Composite and antenna round-trip too, and nothing out of range becomes one.
+        assert_eq!(Vizio::cname_for(1101).as_deref(), Some("comp"));
+        assert_eq!(Vizio::cname_for(1201).as_deref(), Some("tuner"));
+        assert_eq!(Vizio::cname_for(5_000_000_000), None);
     }
 }
 
