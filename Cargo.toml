@@ -12,6 +12,13 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 driver-sdk = { git = "https://github.com/junohouse/driver-sdk", branch = "main" }
 
+# `tests/ir.rs` drives the IR variant into a fake emitter with the SDK's `ir::Rig`, which needs
+# the `pack` feature. Renamed so the driver itself keeps building against `main` without it.
+# `branch = "ir-codes"` until junohouse/driver-sdk merges it; then `main`.
+[dev-dependencies]
+sdk = { package = "driver-sdk", git = "https://github.com/junohouse/driver-sdk", branch = "ir-codes", features = ["pack"] }
+serde_json = "1"
+
 [workspace]
 
 [profile.release]
