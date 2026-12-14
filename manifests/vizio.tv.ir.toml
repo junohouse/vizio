@@ -25,7 +25,7 @@ id = 2
 type = "tv"
 primary = true
 name = "Screen"
-capabilities = { has_volume = true, has_hold = true, has_discrete_input = true }
+capabilities = { has_volume = true, has_discrete_input = true }
 
 [[control]]
 id = 1

@@ -1,6 +1,6 @@
 //! `vizio.tv.ir` pressed into a fake `ir_out` port. See `commands.toml`.
 
-use sdk::ir::{Rig, to_pronto};
+use driver_sdk::ir::{Rig, to_pronto};
 use serde_json::json;
 
 fn rig() -> Rig {
@@ -32,8 +32,10 @@ fn power_is_never_a_toggle_and_inputs_are_discrete() {
     assert!(tv.press("tv", "set_input", json!({ "connection": 9 })).is_err(), "no such jack");
 }
 
+/// The house's emitter is an openHC controller, whose ports cannot hold a key. Everything this
+/// driver offers has to work there too.
 #[test]
-fn volume_ramps() {
-    let up = rig().press("tv", "hold", json!({ "what": "volume_up" })).unwrap();
-    assert_eq!((up.invoke.as_str(), up.code), ("start_repeat", code("NEC1 4 2")));
+fn works_on_a_port_that_cannot_hold() {
+    let r = rig().on_port(json!({ "supports_repeat": false })).check();
+    assert!(r.errors.is_empty(), "{:#?}", r.errors);
 }

@@ -26,7 +26,7 @@ when adding the television and bind an emitter to its IR connection.
 | runtime | wasm | `commands.toml`, no code |
 | power | on / off | toggle only — a room cannot power it |
 | input | discrete, read from the set | discrete HDMI 1–3 and Component, declared |
-| volume | up/down, mute | up/down, mute, hold to ramp |
+| volume | up/down, mute | up/down, mute — a held key is repeated presses |
 | apps | yes | no |
 | state | reported | none |
 
@@ -42,6 +42,9 @@ remote. That decides what is mapped: core's pathfinder sends `on` and `set_input
 route unless the device has *reported* already being there, so those are mapped only to
 discrete codes, never to a toggle. `cargo test --test ir` drives every command into a fake
 emitter with driver-sdk's `ir::Rig`; `junodrv check` runs the same check at pack time.
+
+No `hold`: a driver cannot see whether its emitter can keep a key down, and an openHC
+controller's cannot, so a held button is repeated presses.
 
 Codes are written in protocol form (`NEC1 D S F`) and rendered to Pronto by `junodrv pack`. A
 key the table lacks can be learned from the real remote — capture it (a Flipper Zero is the

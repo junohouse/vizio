@@ -15,8 +15,9 @@ command.volume_up    = { control = 1, invoke = "send", args = { code = "volume_u
 command.volume_down  = { control = 1, invoke = "send", args = { code = "volume_down" } }
 command.mute_toggle  = { control = 1, invoke = "send", args = { code = "mute" } }
 
-command.hold    = { control = 1, invoke = "start_repeat", args = { code = "{what}" } }
-command.release = { control = 1, invoke = "stop_repeat" }
+# No `hold`. A driver cannot see whether the port it is wired to can keep a key down, and an
+# openHC controller's cannot (`supports_repeat = false`), so offering it would be refused there.
+# A held button arrives as repeated presses instead.
 
 [ir]
 # Flipper-IRDB (CC0) at 677dcea60a8b, TVs/Vizio/: every one of the fourteen VIZIO files is this
