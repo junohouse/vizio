@@ -1,0 +1,61 @@
+[driver]
+id = "vizio.tv.ir"
+name = "VIZIO TV (IR)"
+manufacturer = "VIZIO"
+icon = "https://www.vizio.com/etc.clientlibs/vizio/clientlibs/2020/favicon/resources/favicon-152.png"
+version = "1.0.0"
+# The same television as `vizio.tv`, over an emitter instead of the SmartCast API — for the sets
+# that have none: everything before SmartCast, which is what the network driver needs. One
+# product with two ways in, the same arrangement as `apple.tv.ir`.
+variant_of = "vizio.tv"
+# No code. Everything is in `commands.toml`, so an IR-only house never loads the wasm module.
+runtime = "declarative"
+log_level = "info"
+
+# The screen only. A set this old has no apps to drive, so there is no media player.
+#
+# `has_discrete_input`, because VIZIO remotes since at least 2020 carry a key per HDMI port and
+# the codes are VIZIO's long-standing NEC device. Whether an older set answers them is the one
+# thing to check on the real set — and if it does not, nothing breaks: a discrete code a set
+# ignores leaves it where it was. No `has_discrete_power`: no public source has one.
+#
+# No state at all. IR has no way back, so power, input and volume are never reported.
+[[proxy]]
+id = 2
+type = "tv"
+primary = true
+name = "Screen"
+capabilities = { has_volume = true, has_discrete_input = true }
+
+[[control]]
+id = 1
+kind = "ir_out"
+name = "IR Emitter"
+
+# The inputs the discrete keys reach. Declared here because, unlike the network driver, this one
+# cannot read the set's own list. A set with fewer HDMI ports than this shows a jack nobody will
+# wire, which costs nothing.
+[[connection]]
+id = 1
+proxy = 2
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+[[connection]]
+id = 2
+proxy = 2
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 2"
+[[connection]]
+id = 3
+proxy = 2
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 3"
+[[connection]]
+id = 4
+proxy = 2
+dir = "consumer"
+class = "COMPONENT"
+name = "Component"

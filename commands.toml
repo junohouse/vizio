@@ -1,0 +1,36 @@
+# VIZIO TV over IR — `vizio.tv.ir`, the whole driver.
+#
+# `on` and `off` are left unmapped on purpose. Core's pathfinder sends `on` to a screen whenever
+# it routes a room to it, unless the screen has *reported* being on — and an IR set never
+# reports anything. Mapping `on` to the power toggle would turn the set off every time somebody
+# picked a source while it was on. Unmapped, core logs that there is no mapping and moves on.
+#
+# `set_input` *is* mapped, because these are discrete codes: sending HDMI 2 to a set already on
+# HDMI 2 changes nothing. The Input key, which steps, is only `pulse_input`.
+
+command.power_toggle = { control = 1, invoke = "send", args = { code = "power" } }
+command.pulse_input  = { control = 1, invoke = "send", args = { code = "input" } }
+command.set_input    = { control = 1, invoke = "send", args = { code = "input_{connection}" } }
+command.volume_up    = { control = 1, invoke = "send", args = { code = "volume_up" } }
+command.volume_down  = { control = 1, invoke = "send", args = { code = "volume_down" } }
+command.mute_toggle  = { control = 1, invoke = "send", args = { code = "mute" } }
+
+# No `hold`. A driver cannot see whether the port it is wired to can keep a key down, and an
+# openHC controller's cannot (`supports_repeat = false`), so offering it would be refused there.
+# A held button arrives as repeated presses instead.
+
+[ir]
+# Flipper-IRDB (CC0) at 677dcea60a8b, TVs/Vizio/: every one of the fourteen VIZIO files is this
+# NEC device, the 2008-era VX32L included, and power, input, volume and mute are these codes in
+# every file that decodes them. The HDMI and component keys are from Vizio_V405-H19.ir (2020)
+# alone.
+codes.power       = "NEC1 4 8"
+codes.input       = "NEC1 4 47"
+codes.volume_up   = "NEC1 4 2"
+codes.volume_down = "NEC1 4 3"
+codes.mute        = "NEC1 4 9"
+
+codes.input_1 = "NEC1 4 129"   # HDMI 1
+codes.input_2 = "NEC1 4 130"   # HDMI 2
+codes.input_3 = "NEC1 4 131"   # HDMI 3
+codes.input_4 = "NEC1 4 113"   # Component
